@@ -103,15 +103,18 @@ static inline int32_t term(int32_t p, int32_t q, int32_t du, int32_t dv)
     return ((p * du + q * dv + HALF + YUVPACK_BIAS) >> Q) - KB;
 }
 
-/* the definition for one 2x2 block at column x (even) of the row pair y0 / y1 with chroma row c */
-static inline void block_ref(const uint8_t *y0, const uint8_t *y1, const uint8_t *c, uint8_t *d0, uint8_t *d1,
-                             uint32_t x, const yuvpack_xform_t *t, uint32_t layout)
+/* the definition for one 2x2 block at column x (even) of the row pair y0 / y1 with chroma rows c (even) and cn (odd) */
+static inline void block_ref(const uint8_t *y0, const uint8_t *y1, const uint8_t *c, const uint8_t *cn,
+                             uint8_t *d0, uint8_t *d1, uint32_t x, const yuvpack_xform_t *t, uint32_t layout)
 {
-    int32_t du = (int32_t)c[x] - 128, dv = (int32_t)c[x + 1u] - 128;
-    int32_t yt = term(t->ey, t->fy, du, dv) + t->yo;
-    uint32_t cb = sat8(term(t->a, t->b, du, dv) + 128), cr = sat8(term(t->c, t->d, du, dv) + 128);
-    uint32_t c1 = layout & YUVPACK_SWAPC ? cr : cb, c2 = layout & YUVPACK_SWAPC ? cb : cr, k;
+    uint32_t k;
     for (k = 0; k < 2u; k++) {
+        int32_t cu = k ? (int32_t)(((uint32_t)c[x] + (uint32_t)cn[x] + 1u) >> 1) : (int32_t)c[x];
+        int32_t cv = k ? (int32_t)(((uint32_t)c[x + 1u] + (uint32_t)cn[x + 1u] + 1u) >> 1) : (int32_t)c[x + 1u];
+        int32_t du = cu - 128, dv = cv - 128;
+        int32_t yt = term(t->ey, t->fy, du, dv) + t->yo;
+        uint32_t cb = sat8(term(t->a, t->b, du, dv) + 128), cr = sat8(term(t->c, t->d, du, dv) + 128);
+        uint32_t c1 = layout & YUVPACK_SWAPC ? cr : cb, c2 = layout & YUVPACK_SWAPC ? cb : cr;
         const uint8_t *yr = k ? y1 : y0;
         uint8_t *dr = (k ? d1 : d0) + 2u * x;
         uint32_t ya = sat8(((t->ky * (int32_t)yr[x] + HALF + YUVPACK_BIAS) >> Q) - KB + yt);
@@ -129,52 +132,62 @@ void yuvpack_rows_ref(const uint8_t *y, const uint8_t *uv, uint32_t y_strd, uint
                       uint32_t rows, uint8_t *dst, uint32_t dst_strd, const yuvpack_xform_t *t, uint32_t layout)
 {
     uint32_t r, x;
-    for (r = 0; r + 2u <= rows; r += 2u)
+    int vfilt = (layout & YUVPACK_VFILT) != 0u;
+    for (r = 0; r + 2u <= rows; r += 2u) {
+        const uint8_t *c = uv + (r / 2u) * uv_strd;
+        const uint8_t *cn = (vfilt && (rows == 2u || (!(r & 2u) && r + 2u < rows))) ? c + uv_strd : c;
         for (x = 0; x + 2u <= w; x += 2u)
-            block_ref(y + r * y_strd, y + (r + 1u) * y_strd, uv + (r / 2u) * uv_strd, dst + r * dst_strd,
+            block_ref(y + r * y_strd, y + (r + 1u) * y_strd, c, cn, dst + r * dst_strd,
                       dst + (r + 1u) * dst_strd, x, t, layout);
+    }
 }
 
-/* Loads one byte of every 64-byte line of [0, n) of three rows, two lines per cycle (n >= 1). In groups of
+/* Loads one byte of every 64-byte line of [0, n) of three (or four) rows, two lines per cycle (n >= 1). In groups of
  * 8 columns: a pipelined loop runs with interrupts off, and its L2 misses (SDRAM, ~0.5 us each) count in that
  * time, so one group (24 lines) keeps it to tens of us. */
 static uint32_t touch_rows(const uint8_t *restrict a, const uint8_t *restrict b, const uint8_t *restrict c,
-                           uint32_t n)
+                           const uint8_t *restrict cn, uint32_t n)
 {
     uint32_t i, k, cols = n / 64u, s = 0;
     for (i = 0; i < cols; i += 8u) {
         uint32_t e = cols - i < 8u ? cols - i : 8u;
         #pragma MUST_ITERATE(1, 8, 1)
         for (k = i; k < i + e; k++)
-            s += (uint32_t)a[64u * k] + b[64u * k] + c[64u * k];
+            s += (uint32_t)a[64u * k] + b[64u * k] + c[64u * k] + cn[64u * k];
     }
-    return s + a[n - 1u] + b[n - 1u] + c[n - 1u];
+    return s + a[n - 1u] + b[n - 1u] + c[n - 1u] + cn[n - 1u];
 }
+
+#define AVGU8_LL(a_, b_) _itoll(_avgu4(_hill(a_), _hill(b_)), _avgu4(_loll(a_), _loll(b_)))
 
 /* ---- repack: loop body for luma words LSW(x) (x or _swap4(x)) and the pair word WORD(chroma, luma) ---- */
 #define LSW_N(x)       (x)
 #define LSW_S(x)       _swap4(x)
 #define WORD_CL(c, l)  ((c) | (l) << 8)          /* orders 0, 2: chroma at even bytes */
 #define WORD_LC(c, l)  ((l) | (c) << 8)          /* orders 1, 3: luma at even bytes */
-#define RP_ROW(q, yw, LSW, WORD) do {                                                                     \
+#define RP_ROW(q, yw, k0_, k1_, k2_, k3_, LSW, WORD) do {                                                 \
     long long l0_ = _mpyu4ll(LSW(_loll(yw)), 0x01010101u), l1_ = _mpyu4ll(LSW(_hill(yw)), 0x01010101u);  \
-    _amem8((q) + 0) = _itoll(WORD(k1, _hill(l0_)), WORD(k0, _loll(l0_)));                                 \
-    _amem8((q) + 8) = _itoll(WORD(k3, _hill(l1_)), WORD(k2, _loll(l1_)));                                 \
+    _amem8((q) + 0) = _itoll(WORD(k1_, _hill(l0_)), WORD(k0_, _loll(l0_)));                               \
+    _amem8((q) + 8) = _itoll(WORD(k3_, _hill(l1_)), WORD(k2_, _loll(l1_)));                               \
 } while (0)
 #define RP_BODY(LSW, WORD) do {                                                                           \
     long long ya_ = _mem8_const(pa + 8u * i), yb_ = _mem8_const(pb + 8u * i);                             \
-    long long cc_ = _mem8_const(pc + 8u * i);                                                             \
+    long long cc_ = _mem8_const(pc + 8u * i), ccn_ = _mem8_const(pcn + 8u * i);                           \
+    long long cco_ = AVGU8_LL(cc_, ccn_);                                                                 \
     long long c01_ = _mpyu4ll(_loll(cc_), 0x01010101u), c23_ = _mpyu4ll(_hill(cc_), 0x01010101u);         \
+    long long d01_ = _mpyu4ll(_loll(cco_), 0x01010101u), d23_ = _mpyu4ll(_hill(cco_), 0x01010101u);       \
     uint32_t k0 = _rotl(_loll(c01_), rc), k1 = _rotl(_hill(c01_), rc);                                    \
     uint32_t k2 = _rotl(_loll(c23_), rc), k3 = _rotl(_hill(c23_), rc);                                    \
-    RP_ROW(qa + 16u * i, ya_, LSW, WORD);                                                                 \
-    RP_ROW(qb + 16u * i, yb_, LSW, WORD);                                                                 \
+    uint32_t m0 = _rotl(_loll(d01_), rc), m1 = _rotl(_hill(d01_), rc);                                    \
+    uint32_t m2 = _rotl(_loll(d23_), rc), m3 = _rotl(_hill(d23_), rc);                                    \
+    RP_ROW(qa + 16u * i, ya_, k0, k1, k2, k3, LSW, WORD);                                                 \
+    RP_ROW(qb + 16u * i, yb_, m0, m1, m2, m3, LSW, WORD);                                                 \
 } while (0)
 
-/* n (1..CHUNK) iterations of 2 rows x 8 pixels: luma rows pa / pb, chroma row pc, output rows qa / qb (8-byte
+/* n (1..CHUNK) iterations of 2 rows x 8 pixels: luma rows pa / pb, chroma rows pc / pcn, output rows qa / qb (8-byte
  * aligned); rc = 0 or 16 (the chroma spread rotated: C2 first) */
 static void rp_0(const uint8_t *restrict pa, const uint8_t *restrict pb, const uint8_t *restrict pc,
-                 uint8_t *restrict qa, uint8_t *restrict qb, uint32_t n, uint32_t rc)
+                 const uint8_t *restrict pcn, uint8_t *restrict qa, uint8_t *restrict qb, uint32_t n, uint32_t rc)
 {
     uint32_t i;
     #pragma MUST_ITERATE(1, 80, 1)
@@ -182,7 +195,7 @@ static void rp_0(const uint8_t *restrict pa, const uint8_t *restrict pb, const u
         RP_BODY(LSW_N, WORD_CL);
 }
 static void rp_1(const uint8_t *restrict pa, const uint8_t *restrict pb, const uint8_t *restrict pc,
-                 uint8_t *restrict qa, uint8_t *restrict qb, uint32_t n, uint32_t rc)
+                 const uint8_t *restrict pcn, uint8_t *restrict qa, uint8_t *restrict qb, uint32_t n, uint32_t rc)
 {
     uint32_t i;
     #pragma MUST_ITERATE(1, 80, 1)
@@ -190,7 +203,7 @@ static void rp_1(const uint8_t *restrict pa, const uint8_t *restrict pb, const u
         RP_BODY(LSW_N, WORD_LC);
 }
 static void rp_2(const uint8_t *restrict pa, const uint8_t *restrict pb, const uint8_t *restrict pc,
-                 uint8_t *restrict qa, uint8_t *restrict qb, uint32_t n, uint32_t rc)
+                 const uint8_t *restrict pcn, uint8_t *restrict qa, uint8_t *restrict qb, uint32_t n, uint32_t rc)
 {
     uint32_t i;
     #pragma MUST_ITERATE(1, 80, 1)
@@ -198,7 +211,7 @@ static void rp_2(const uint8_t *restrict pa, const uint8_t *restrict pb, const u
         RP_BODY(LSW_S, WORD_CL);
 }
 static void rp_3(const uint8_t *restrict pa, const uint8_t *restrict pb, const uint8_t *restrict pc,
-                 uint8_t *restrict qa, uint8_t *restrict qb, uint32_t n, uint32_t rc)
+                 const uint8_t *restrict pcn, uint8_t *restrict qa, uint8_t *restrict qb, uint32_t n, uint32_t rc)
 {
     uint32_t i;
     #pragma MUST_ITERATE(1, 80, 1)
@@ -229,7 +242,8 @@ static void rp_3(const uint8_t *restrict pa, const uint8_t *restrict pb, const u
 } while (0)
 #define G_BODY(PAIR) do {                                                                                 \
     long long ya_ = _mem8_const(pa + 8u * i), yb_ = _mem8_const(pb + 8u * i);                             \
-    long long cc_ = _mem8_const(pc + 8u * i);                                                             \
+    long long cc_ = _mem8_const(pc + 8u * i), ccn_ = _mem8_const(pcn + 8u * i);                           \
+    long long cco_ = AVGU8_LL(cc_, ccn_);                                                                 \
     long long s01_ = _mpyu4ll(_loll(cc_), 0x04040404u), s23_ = _mpyu4ll(_hill(cc_), 0x04040404u);         \
     uint32_t cw0, yt0, cw1, yt1, cw2, yt2, cw3, yt3;                                                      \
     G_BLOCK(_loll(s01_), cw0, yt0);                                                                       \
@@ -237,6 +251,11 @@ static void rp_3(const uint8_t *restrict pa, const uint8_t *restrict pb, const u
     G_BLOCK(_loll(s23_), cw2, yt2);                                                                       \
     G_BLOCK(_hill(s23_), cw3, yt3);                                                                       \
     G_ROW(qa + 16u * i, ya_, PAIR);                                                                       \
+    s01_ = _mpyu4ll(_loll(cco_), 0x04040404u); s23_ = _mpyu4ll(_hill(cco_), 0x04040404u);                 \
+    G_BLOCK(_loll(s01_), cw0, yt0);                                                                       \
+    G_BLOCK(_hill(s01_), cw1, yt1);                                                                       \
+    G_BLOCK(_loll(s23_), cw2, yt2);                                                                       \
+    G_BLOCK(_hill(s23_), cw3, yt3);                                                                       \
     G_ROW(qb + 16u * i, yb_, PAIR);                                                                       \
 } while (0)
 
@@ -249,7 +268,7 @@ typedef struct { uint32_t k1, k2, ke; int32_t kt1, kt2, kte, ky2; } gen_k_t;
     int32_t kt1 = g->kt1, kt2 = g->kt2, kte = g->kte, ky2 = g->ky2
 
 static void gx_0(const uint8_t *restrict pa, const uint8_t *restrict pb, const uint8_t *restrict pc,
-                 uint8_t *restrict qa, uint8_t *restrict qb, uint32_t n, const gen_k_t *g)
+                 const uint8_t *restrict pcn, uint8_t *restrict qa, uint8_t *restrict qb, uint32_t n, const gen_k_t *g)
 {
     G_FUNC_HEAD;
     #pragma MUST_ITERATE(1, 80, 1)
@@ -257,7 +276,7 @@ static void gx_0(const uint8_t *restrict pa, const uint8_t *restrict pb, const u
         G_BODY(PAIR_0);
 }
 static void gx_1(const uint8_t *restrict pa, const uint8_t *restrict pb, const uint8_t *restrict pc,
-                 uint8_t *restrict qa, uint8_t *restrict qb, uint32_t n, const gen_k_t *g)
+                 const uint8_t *restrict pcn, uint8_t *restrict qa, uint8_t *restrict qb, uint32_t n, const gen_k_t *g)
 {
     G_FUNC_HEAD;
     #pragma MUST_ITERATE(1, 80, 1)
@@ -265,7 +284,7 @@ static void gx_1(const uint8_t *restrict pa, const uint8_t *restrict pb, const u
         G_BODY(PAIR_1);
 }
 static void gx_2(const uint8_t *restrict pa, const uint8_t *restrict pb, const uint8_t *restrict pc,
-                 uint8_t *restrict qa, uint8_t *restrict qb, uint32_t n, const gen_k_t *g)
+                 const uint8_t *restrict pcn, uint8_t *restrict qa, uint8_t *restrict qb, uint32_t n, const gen_k_t *g)
 {
     G_FUNC_HEAD;
     #pragma MUST_ITERATE(1, 80, 1)
@@ -273,7 +292,7 @@ static void gx_2(const uint8_t *restrict pa, const uint8_t *restrict pb, const u
         G_BODY(PAIR_2);
 }
 static void gx_3(const uint8_t *restrict pa, const uint8_t *restrict pb, const uint8_t *restrict pc,
-                 uint8_t *restrict qa, uint8_t *restrict qb, uint32_t n, const gen_k_t *g)
+                 const uint8_t *restrict pcn, uint8_t *restrict qa, uint8_t *restrict qb, uint32_t n, const gen_k_t *g)
 {
     G_FUNC_HEAD;
     #pragma MUST_ITERATE(1, 80, 1)
@@ -282,12 +301,11 @@ static void gx_3(const uint8_t *restrict pa, const uint8_t *restrict pb, const u
 }
 
 /* The source sum (yuvpack_rows_sum) of one iteration: the 8 luma bytes of each row and the 8 CbCr bytes as
- * little-endian words; h0 and h1 are sums of three of the six words each, h2 and h3 the sums of h0 / h1 after
- * each iteration, so that the same change in another column gives another sum (plain sums alone are equal when an
- * encoder moves one sample up and another down by 1, which the phone's streams do in many pictures) */
-#define SRC_SUM(ya, yb, cc) do {                                                                          \
-    h0 += _loll(ya) + _hill(yb) + _loll(cc);                                                              \
-    h1 += _hill(ya) + _loll(yb) + _hill(cc);                                                              \
+ * little-endian words; when vertical chroma filtering is active (cco != cc), any change in the blended odd-row
+ * chroma also perturbs h0..h3, while cco == cc leaves the sum bit-identical to the unfiltered definition. */
+#define SRC_SUM2(ya, yb, cc, cco) do {                                                                    \
+    h0 += _loll(ya) + _hill(yb) + _loll(cc) + _rotl(_loll(cc) ^ _loll(cco), 7);                           \
+    h1 += _hill(ya) + _loll(yb) + _hill(cc) + _rotl(_hill(cc) ^ _hill(cco), 7);                           \
     h2 += h0;                                                                                             \
     h3 += h1;                                                                                             \
 } while (0)
@@ -320,17 +338,22 @@ static void gx_3(const uint8_t *restrict pa, const uint8_t *restrict pb, const u
 } while (0)
 #define F_BODY(FW, Q1, Q2) do {                                                                           \
     long long ya_ = _mem8_const(pa + 8u * i), yb_ = _mem8_const(pb + 8u * i);                             \
-    long long cc_ = _mem8_const(pc + 8u * i);                                                             \
+    long long cc_ = _mem8_const(pc + 8u * i), ccn_ = _mem8_const(pcn + 8u * i);                           \
+    long long cco_ = AVGU8_LL(cc_, ccn_);                                                                 \
     long long c01_ = _mpyu4ll(_loll(cc_), F2L_CM), c23_ = _mpyu4ll(_hill(cc_), F2L_CM);                   \
     long long q0_ = F_CP(_loll(c01_)), q1_ = F_CP(_hill(c01_));                                           \
     long long q2_ = F_CP(_loll(c23_)), q3_ = F_CP(_hill(c23_));                                           \
-    SRC_SUM(ya_, yb_, cc_);                                                                               \
+    SRC_SUM2(ya_, yb_, cc_, cco_);                                                                        \
     F_ROW(qa + 16u * i, ya_, FW, Q1, Q2);                                                                 \
+    c01_ = _mpyu4ll(_loll(cco_), F2L_CM); c23_ = _mpyu4ll(_hill(cco_), F2L_CM);                           \
+    q0_ = F_CP(_loll(c01_)); q1_ = F_CP(_hill(c01_));                                                     \
+    q2_ = F_CP(_loll(c23_)); q3_ = F_CP(_hill(c23_));                                                     \
     F_ROW(qb + 16u * i, yb_, FW, Q1, Q2);                                                                 \
 } while (0)
 #define F_FUNC(name, FW, Q1, Q2)                                                                          \
 static void name(const uint8_t *restrict pa, const uint8_t *restrict pb, const uint8_t *restrict pc,      \
-                 uint8_t *restrict qa, uint8_t *restrict qb, uint32_t n, uint32_t *restrict sum)          \
+                 const uint8_t *restrict pcn, uint8_t *restrict qa, uint8_t *restrict qb, uint32_t n,     \
+                 uint32_t *restrict sum)                                                                  \
 {                                                                                                         \
     uint32_t i, h0 = sum[0], h1 = sum[1], h2 = sum[2], h3 = sum[3];                                       \
     _Pragma("MUST_ITERATE(1, 80, 1)")                                                                     \
@@ -348,7 +371,7 @@ F_FUNC(fl_2s, FW_2, _hill, _loll)
 F_FUNC(fl_3s, FW_3, _hill, _loll)
 
 typedef void (*fl_fn)(const uint8_t *restrict, const uint8_t *restrict, const uint8_t *restrict,
-                      uint8_t *restrict, uint8_t *restrict, uint32_t, uint32_t *restrict);
+                      const uint8_t *restrict, uint8_t *restrict, uint8_t *restrict, uint32_t, uint32_t *restrict);
 static const fl_fn fl_tab[8] = { fl_0, fl_1, fl_2, fl_3, fl_0s, fl_1s, fl_2s, fl_3s };   /* order | YUVPACK_SWAPC */
 
 static int is_f2l(const yuvpack_xform_t *t)
@@ -358,9 +381,9 @@ static int is_f2l(const yuvpack_xform_t *t)
 }
 
 typedef void (*rp_fn)(const uint8_t *restrict, const uint8_t *restrict, const uint8_t *restrict,
-                      uint8_t *restrict, uint8_t *restrict, uint32_t, uint32_t);
+                      const uint8_t *restrict, uint8_t *restrict, uint8_t *restrict, uint32_t, uint32_t);
 typedef void (*gx_fn)(const uint8_t *restrict, const uint8_t *restrict, const uint8_t *restrict,
-                      uint8_t *restrict, uint8_t *restrict, uint32_t, const gen_k_t *);
+                      const uint8_t *restrict, uint8_t *restrict, uint8_t *restrict, uint32_t, const gen_k_t *);
 static const rp_fn rp_tab[4] = { rp_0, rp_1, rp_2, rp_3 };
 static const gx_fn gx_tab[4] = { gx_0, gx_1, gx_2, gx_3 };
 
@@ -374,26 +397,31 @@ static int32_t kterm(int32_t p, int32_t q, int32_t off)
 
 /* SRC_SUM over n (1..CHUNK) iterations, for the paths that do not sum while they convert */
 static void sum_blocks(const uint8_t *restrict pa, const uint8_t *restrict pb, const uint8_t *restrict pc,
-                       uint32_t n, uint32_t *restrict sum)
+                       const uint8_t *restrict pcn, uint32_t n, uint32_t *restrict sum)
 {
     uint32_t i, h0 = sum[0], h1 = sum[1], h2 = sum[2], h3 = sum[3];
     #pragma MUST_ITERATE(1, 80, 1)
     for (i = 0; i < n; i++) {
         long long ya_ = _mem8_const(pa + 8u * i), yb_ = _mem8_const(pb + 8u * i);
-        long long cc_ = _mem8_const(pc + 8u * i);
-        SRC_SUM(ya_, yb_, cc_);
+        long long cc_ = _mem8_const(pc + 8u * i), ccn_ = _mem8_const(pcn + 8u * i);
+        long long cco_ = AVGU8_LL(cc_, ccn_);
+        SRC_SUM2(ya_, yb_, cc_, cco_);
     }
     sum[0] = h0; sum[1] = h1; sum[2] = h2; sum[3] = h3;
 }
 
 /* the source sum of row pairs whose bytes come from the definition: whole iterations, then per 2x2 block */
-static void sum_ref(const uint8_t *y0, const uint8_t *y1, const uint8_t *c, uint32_t x, uint32_t w, uint32_t *sum)
+static void sum_ref(const uint8_t *y0, const uint8_t *y1, const uint8_t *c, const uint8_t *cn,
+                    uint32_t x, uint32_t w, uint32_t *sum)
 {
     for (; x + 8u <= w; x += 8u)
-        sum_blocks(y0 + x, y1 + x, c + x, 1u, sum);
+        sum_blocks(y0 + x, y1 + x, c + x, cn + x, 1u, sum);
     for (; x < w; x += 2u) {
+        uint32_t c0 = (uint32_t)c[x] | (uint32_t)c[x + 1u] << 8;
+        uint32_t co = (((uint32_t)c[x] + (uint32_t)cn[x] + 1u) >> 1) |
+                      ((((uint32_t)c[x + 1u] + (uint32_t)cn[x + 1u] + 1u) >> 1) << 8);
         sum[0] += (uint32_t)y0[x] | (uint32_t)y0[x + 1u] << 8 | (uint32_t)y1[x] << 16 | (uint32_t)y1[x + 1u] << 24;
-        sum[1] += (uint32_t)c[x] | (uint32_t)c[x + 1u] << 8;
+        sum[1] += c0 + _rotl(c0 ^ co, 7);
         sum[2] += sum[0];
         sum[3] += sum[1];
     }
@@ -406,19 +434,23 @@ static void rows_do(const uint8_t *y, const uint8_t *uv, uint32_t y_strd, uint32
 {
     uint32_t r, x, n8 = w / 8u, sum = 0, order = layout & 3u, swapc = (layout & YUVPACK_SWAPC) != 0u, rc;
     int f2l = is_f2l(t), ident = !f2l && yuvpack_is_identity(t), touch = !(layout & YUVPACK_SRC_L2);
+    int vfilt = (layout & YUVPACK_VFILT) != 0u;
     gen_k_t g;
 
     /* Within these ranges the 16-bit lanes hold |yv| <= 510, |yt| <= 1536, the chroma lanes |c'| <= 640 (no
      * wrap) and the 32-bit terms stay below 2^28; outside them, for odd sizes or a dst (stride) that is not
      * 8-byte aligned, the definition (same bytes, counted). */
     if (w > YUVPACK_MAX_W || (w & 1u) || (rows & 1u) || (dst_strd & 7u) || ((uint32_t)(uintptr_t)dst & 7u) ||
-        (layout & ~15u) ||
+        (layout & ~31u) ||
         (!f2l && (t->ky < 0 || t->ky > 32767 || t->yo < -1024 || t->yo > 1024 || !c16(t->ey) || !c16(t->fy) ||
                   !c16(t->a) || !c16(t->b) || !c16(t->c) || !c16(t->d)))) {
         n_fallback++;
-        yuvpack_rows_ref(y, uv, y_strd, uv_strd, w, rows, dst, dst_strd, t, layout & 7u);
-        for (r = 0; want && r + 2u <= rows; r += 2u)
-            sum_ref(y + r * y_strd, y + (r + 1u) * y_strd, uv + (r / 2u) * uv_strd, 0u, w & ~1u, sum4);
+        yuvpack_rows_ref(y, uv, y_strd, uv_strd, w, rows, dst, dst_strd, t, layout & (7u | YUVPACK_VFILT));
+        for (r = 0; want && r + 2u <= rows; r += 2u) {
+            const uint8_t *c = uv + (r / 2u) * uv_strd;
+            const uint8_t *cn = (vfilt && (rows == 2u || (!(r & 2u) && r + 2u < rows))) ? c + uv_strd : c;
+            sum_ref(y + r * y_strd, y + (r + 1u) * y_strd, c, cn, 0u, w & ~1u, sum4);
+        }
         return;
     }
     if (w == 0u)
@@ -437,28 +469,31 @@ static void rows_do(const uint8_t *y, const uint8_t *uv, uint32_t y_strd, uint32
     }
     for (r = 0; r < rows; r += 2u) {
         const uint8_t *y0 = y + r * y_strd, *y1 = y0 + y_strd, *c = uv + (r / 2u) * uv_strd;
+        const uint8_t *cn = (vfilt && (rows == 2u || (!(r & 2u) && r + 2u < rows))) ? c + uv_strd : c;
         uint8_t *d0 = dst + r * dst_strd, *d1 = d0 + dst_strd;
         uint32_t x0;
         if (touch)
-            sum += touch_rows(y0, y1, c, w);
+            sum += touch_rows(y0, y1, c, cn, w);
         for (x0 = 0; x0 < n8; x0 += CHUNK) {
             uint32_t n = n8 - x0 < CHUNK ? n8 - x0 : CHUNK;
             if (f2l) {
-                fl_tab[layout & 7u](y0 + 8u * x0, y1 + 8u * x0, c + 8u * x0, d0 + 16u * x0, d1 + 16u * x0, n,
-                                    sum4);
+                fl_tab[layout & 7u](y0 + 8u * x0, y1 + 8u * x0, c + 8u * x0, cn + 8u * x0, d0 + 16u * x0,
+                                    d1 + 16u * x0, n, sum4);
                 continue;
             }
             if (want)
-                sum_blocks(y0 + 8u * x0, y1 + 8u * x0, c + 8u * x0, n, sum4);
+                sum_blocks(y0 + 8u * x0, y1 + 8u * x0, c + 8u * x0, cn + 8u * x0, n, sum4);
             if (ident)
-                rp_tab[order](y0 + 8u * x0, y1 + 8u * x0, c + 8u * x0, d0 + 16u * x0, d1 + 16u * x0, n, rc);
+                rp_tab[order](y0 + 8u * x0, y1 + 8u * x0, c + 8u * x0, cn + 8u * x0, d0 + 16u * x0, d1 + 16u * x0,
+                              n, rc);
             else
-                gx_tab[order](y0 + 8u * x0, y1 + 8u * x0, c + 8u * x0, d0 + 16u * x0, d1 + 16u * x0, n, &g);
+                gx_tab[order](y0 + 8u * x0, y1 + 8u * x0, c + 8u * x0, cn + 8u * x0, d0 + 16u * x0, d1 + 16u * x0,
+                              n, &g);
         }
         for (x = 8u * n8; x < w; x += 2u)   /* the last 2, 4 or 6 columns */
-            block_ref(y0, y1, c, d0, d1, x, t, layout);
+            block_ref(y0, y1, c, cn, d0, d1, x, t, layout);
         if (want && 8u * n8 < w)
-            sum_ref(y0, y1, c, 8u * n8, w, sum4);
+            sum_ref(y0, y1, c, cn, 8u * n8, w, sum4);
     }
     if (touch)
         yuvpack_touch_sum = sum;

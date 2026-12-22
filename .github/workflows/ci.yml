@@ -1,0 +1,83 @@
+name: CI
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+
+jobs:
+  host-tests-asan:
+    name: Host Tests & SH-4 / C64x Verification (ASan + UBSan)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Fetch mbedTLS v3.6.7 for TLS 1.2 / AES-GCM verification
+        run: |
+          if [ ! -f third_party/mbedtls/include/mbedtls/ssl.h ]; then
+            git clone --depth 1 --branch v3.6.7 https://github.com/Mbed-TLS/mbedtls.git third_party/mbedtls
+          fi
+
+      - name: Install ASan/UBSan compiler wrappers
+        run: |
+          mkdir -p "$RUNNER_TEMP/bin"
+          cat > "$RUNNER_TEMP/bin/gcc" << 'EOF'
+          #!/usr/bin/env bash
+          exec /usr/bin/gcc -fsanitize=address,undefined -fno-omit-frame-pointer "$@"
+          EOF
+          cat > "$RUNNER_TEMP/bin/g++" << 'EOF'
+          #!/usr/bin/env bash
+          exec /usr/bin/g++ -fsanitize=address,undefined -fno-omit-frame-pointer "$@"
+          EOF
+          chmod +x "$RUNNER_TEMP/bin/gcc" "$RUNNER_TEMP/bin/g++"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+
+      - name: Run protocol, HMI, audio, SH-4 GCM, and installer suites
+        env:
+          ASAN_OPTIONS: detect_leaks=0:halt_on_error=1
+          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+        run: |
+          python3 tools/test_proto_vfilt.py
+          python3 tools/test_aa_progress.py
+          python3 tools/test_aa_rx_pts.py
+          python3 tools/test_asn_mix.py
+          python3 tools/test_audio_flow.py
+          python3 tools/test_audio_ptt.py
+          python3 tools/test_audio_start.py
+          python3 tools/test_autoconnect.py
+          python3 tools/test_b0909.py
+          python3 tools/test_cadence.py
+          python3 tools/test_dsp_recovery.py
+          python3 tools/test_flip_stats.py
+          python3 tools/test_gcm_flow.py
+          python3 tools/test_hd_profiles.py
+          python3 tools/test_hmi_executor.py
+          python3 tools/test_hmi_loader.py
+          python3 tools/test_legacy_tui.py
+          python3 tools/test_packaged_languages.py
+          python3 tools/test_speech_route.py
+          python3 tools/test_tls_gcm.py
+          python3 tools/test_tls_rx_direct.py
+          python3 tools/test_tui_key_scan.py
+          python3 tools/test_usb_prefetch.py
+          python3 tools/test_usb_watch.py
+          python3 tools/test_vack.py
+          python3 tools/test_video_nals.py
+          python3 tools/check_pipeline.py
+          python3 tools/test_installer_cleanup.py
+          python3 tools/test_installer_connector.py
+          python3 tools/test_installer_recovery.py
+
+      - name: Run C64x DSP rgbout + yuvpack PCI/QDMA simulation test
+        env:
+          ASAN_OPTIONS: detect_leaks=0:halt_on_error=1
+          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+        run: |
+          gcc -O2 -DRGBOUT_EARLY=1 \
+            -Isrc/c64avc/shim -Isrc/c64avc/shim/c64x \
+            tools/c64avc_host/test_rgbout.c \
+            src/c64avc/shim/pcim.c \
+            src/c64avc/shim/c64x/yuvpack.c \
+            -o /tmp/test_rgbout
+          /tmp/test_rgbout

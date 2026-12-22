@@ -243,7 +243,7 @@ static volatile int g_stop;
 static void on_term(int s) { (void)s; g_stop = 1; }
 static aring_hdr *g_ring;
 static unsigned g_rpos, g_gen;
-struct mono_mix { unsigned pos, gen, primed, bytes; short last; };
+struct mono_mix { unsigned pos, gen, primed, bytes; short hist[2]; };
 static struct mono_mix sys_mix, voice_mix;
 static int mix_voice;
 static void ring_attach(void)
@@ -273,17 +273,22 @@ static void ring_attach(void)
 #define EMA_SHIFT   7
 #define RING_FRAMES (ARING_CH / 4u)
 
-/* AA system sounds (ch6 -> ring 2, 16 kHz mono S16LE): PF/3 = 168 samples per pack, linear x3
- * upsample, added to both channels with saturation. */
+/* AA system sounds & nosvs voice (16 kHz mono S16LE): PF/3 = 168 samples per pack, 12-tap (3x4)
+ * Hamming-windowed sinc polyphase 3x Nyquist upsampler, added to both channels with saturation. */
 static void mix_mono(short *out, int ch, struct mono_mix *q)
 {
     enum { N = PF / 3u, NB = N * 2u };
-    short v[N];
+    static const short kUp3Q12[3][4] = {
+        { -261, 3157, 1295,  -95 },     /* u = 1/3: DC sum = 4096 */
+        {  -95, 1295, 3157, -261 },     /* u = 2/3: DC sum = 4096 */
+        {    0,    0, 4096,    0 }      /* u = 3/3: exact Nyquist grid sample */
+    };
+    short v[N + 1];
     unsigned avail, got = 0, i;
     if (!g_ring->active[ch] && (ch != 1 || q->pos == g_ring->wpos[ch])) { q->primed = 0; q->pos = g_ring->wpos[ch]; return; }
     if (g_ring->gen[ch] != q->gen) { q->gen = g_ring->gen[ch];
         if (ch != 1) q->pos = g_ring->wpos[ch];
-        q->primed = 0; q->last = 0; }
+        q->primed = 0; q->hist[0] = 0; q->hist[1] = 0; }
     avail = g_ring->wpos[ch] - q->pos;
     if (avail > ARING_CH || avail > 30u * NB) { q->pos = g_ring->wpos[ch] - 6u * NB; avail = 6u * NB; }
     if (!q->primed && (avail >= 6u * NB || (ch == 1 && avail && !g_ring->active[ch]))) q->primed = 1;   /* 63 ms */
@@ -296,17 +301,27 @@ static void mix_mono(short *out, int ch, struct mono_mix *q)
         if (k > got) k = got;
         memcpy(v, d + o, k);
         if (got > k) memcpy((uint8_t *)v + k, d, got - k);
+        if (got == NB && avail - got >= 2u) {   /* non-consuming 1-sample lookahead across pack boundary */
+            unsigned po = (q->pos + got) & (ARING_CH - 1);
+            uint16_t nx = (uint16_t)d[po] | ((uint16_t)d[(po + 1u) & (ARING_CH - 1)] << 8);
+            v[N] = (short)nx;
+        }
     }
     q->pos += got; q->bytes += got;
     if (got < NB) q->primed = 0;
     for (i = 0; i < PF; ++i) {
         unsigned j = i / 3u, k = i % 3u;
-        int a = j ? v[j - 1] : q->last, b = v[j], x = a + (b - a) * (int)(k + 1u) / 3;
+        const short *h = kUp3Q12[k];
+        int s0 = j >= 2u ? v[j - 2u] : (j == 1u ? q->hist[1] : q->hist[0]);
+        int s1 = j >= 1u ? v[j - 1u] : q->hist[1];
+        int s2 = v[j], s3 = v[j + 1u];
+        int x = (h[0] * s0 + h[1] * s1 + h[2] * s2 + h[3] * s3 + 2048) >> 12;
         int l = out[2 * i] + x, r = out[2 * i + 1] + x;
         out[2 * i] = (short)(l > 32767 ? 32767 : l < -32768 ? -32768 : l);
         out[2 * i + 1] = (short)(r > 32767 ? 32767 : r < -32768 ? -32768 : r);
     }
-    q->last = v[N - 1];
+    q->hist[0] = v[N - 2u];
+    q->hist[1] = v[N - 1u];
 }
 
 static struct {
