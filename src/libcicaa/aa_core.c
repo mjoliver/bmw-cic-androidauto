@@ -28,6 +28,8 @@
 #include "mbedtls/x509_crt.h"
 #include "mbedtls/pk.h"
 #include "mbedtls/error.h"
+#include "aa_tls_rx.h"
+#include "aa_gcm_fast.h"
 
 enum { CH_CONTROL = 0, CH_INPUT = 1, CH_SENSOR = 2, CH_VIDEO = 3 };
 enum { F_FIRST = 1, F_LAST = 2, F_COMPLETE = 3, F_CONTROL = 4, F_ENC = 8 };
@@ -43,12 +45,17 @@ enum { AV_MEDIA_TS = 0x0000, AV_MEDIA = 0x0001, AV_SETUP_REQ = 0x8000, AV_START 
        INPUT_BINDING_REQ = 0x8002, INPUT_BINDING_RESP = 0x8003 };
 
 #define RXCAP 262144
+/* Largest USB frame: 8-byte header + 16-bit payload length. rx is consumed by
+ * advancing rxr; the unread tail is moved to the front only when less than
+ * one such frame (plus one 16 KiB URB) still fits behind it. */
+#define RX_FRAME_MAX (8 + 65535)
+#define RX_COMPACT_AT (RX_FRAME_MAX + 16384)
 typedef struct {
     aa_transport_t *t;
     aa_log_fn lg;
     mbedtls_ssl_context *ssl;       /* set after TLS: frames then encrypted */
     int enc;
-    unsigned char rx[RXCAP]; size_t rx_off, rxn;
+    unsigned char rx[RXCAP]; size_t rxr, rxn;   /* unread bytes: rx[rxr .. rxr+rxn) */
     unsigned char single[65536], *msg;
     size_t msgn;
     /* Only fragmented streams need storage beyond one read_msg call. */
@@ -58,6 +65,14 @@ typedef struct {
     unsigned long long video_first, frag_first, tls_us, frag_tls_us;
     unsigned long long big_span, big_tls, big_push;
     unsigned long big_count, big_bytes;
+    /* Bytes moved per VRX window: decrypted straight from rx, decrypted by
+     * mbedtls_ssl_read (BIO copy + in-place + copy out), rx compaction,
+     * TLS leftovers copied into tin. */
+    unsigned long long mv_direct, mv_mbed, mv_rxmove, mv_tin, mv_compact_n;
+    /* Video message assembled straight in the shared ring (av_native_reserve):
+       msg base 10 bytes before the reservation, so msgid + u64 timestamp sit in
+       the record header space and the Annex-B bytes start the record payload. */
+    unsigned char *vring; size_t vring_cap;
     unsigned long input_count, input_max_us;
     int msg_ch, msg_flags, hd;
     const unsigned char *tin_view; /* borrowed only during synchronous ssl_read */
@@ -168,9 +183,14 @@ static int bio_recv(void *ctx, unsigned char *b, size_t n)
 }
 static void tin_push(aa_t *a, const unsigned char *p, size_t n)
 {
-    if (a->tin_r) { memmove(a->tin, a->tin + a->tin_r, a->tin_w - a->tin_r); a->tin_w -= a->tin_r; a->tin_r = 0; }
+    if (a->tin_r) {
+        memmove(a->tin, a->tin + a->tin_r, a->tin_w - a->tin_r);
+        a->mv_tin += a->tin_w - a->tin_r;
+        a->tin_w -= a->tin_r; a->tin_r = 0;
+    }
     if (a->tin_w + n > sizeof a->tin) n = sizeof a->tin - a->tin_w;
     memcpy(a->tin + a->tin_w, p, n);
+    a->mv_tin += n;
     a->tin_w += n;
 }
 
@@ -206,6 +226,40 @@ static int send_msg(aa_t *a, int ch, int ctrl, int msgid, const unsigned char *b
 static unsigned long long mono_us(void);
 #include "aa_audio.h"
 
+#define VRING_LEAD 10   /* msgid (2) + timestamp (8) of AV_MEDIA_TS */
+/* Message base in the ring for a video message of at most max bytes, or NULL.
+   The debug dumps need the original bytes, which in-place conversion rewrites. */
+static unsigned char *vring_take(aa_t *a, size_t max)
+{
+    unsigned char *r;
+    if (a->vfd >= 0 || a->cfd >= 0 || !(r = av_native_reserve(max))) return NULL;
+    a->vring = r - VRING_LEAD;
+    a->vring_cap = max + VRING_LEAD;
+    return a->vring;
+}
+/* A message on another stream needs the ring (copy path) while a video message
+   is still being assembled there: move what we have to owned storage first. */
+static int vring_evict(aa_t *a, int ch)
+{
+    if (!a->vring) return 0;
+    if (!a->frag[ch].data) {
+        if (a->allocated >= 8 || !(a->frag[ch].data = malloc(RXCAP + 1))) return -1;
+        a->allocated++;
+    }
+    memcpy(a->frag[ch].data, a->vring, a->frag[ch].n);
+    a->vring = NULL;
+    av_native_release();
+    a->lg("AA video ring reservation moved to owned storage (%u bytes)", (unsigned)a->frag[ch].n);
+    return 0;
+}
+
+static void rx_consume(aa_t *a, size_t k)
+{
+    a->rxr += k;
+    a->rxn -= k;
+    if (!a->rxn) a->rxr = 0;
+}
+
 /* 1 complete message, 0 timeout, <0 error. Short live polls can also
  * return 2 at a video fragment boundary to service input and ACKs. */
 static int read_msg(aa_t *a, int timeout_ms)
@@ -215,23 +269,24 @@ static int read_msg(aa_t *a, int timeout_ms)
     unsigned long long deadline = timeout_ms > 0 && timeout_ms <= 5 ?
         mono_us() + 1000ULL * timeout_ms : 0;
     for (;;) {
-        if (a->rx_off >= a->rxn) a->rx_off = a->rxn = 0;
-        while (a->rxn - a->rx_off >= 4) {
-            unsigned char *rxp = a->rx + a->rx_off;
-            size_t rx_avail = a->rxn - a->rx_off;
-            int ch = rxp[0], fl = rxp[1];
-            size_t sz = ((size_t)rxp[2] << 8) | rxp[3];
+        while (a->rxn >= 4) {
+            const unsigned char *f = a->rx + a->rxr;
+            int ch = f[0], fl = f[1];
+            size_t sz = ((size_t)f[2] << 8) | f[3];
             size_t hdr = ((fl & F_COMPLETE) == F_FIRST) ? 8 : 4;
             int single = (fl & F_COMPLETE) == F_COMPLETE;
             size_t cap = single ? sizeof a->single - 1 : RXCAP;
-            if (rx_avail < hdr + sz) break;
+            if (a->rxn < hdr + sz) break;
+            if (ch == CH_VIDEO && single && a->frag[CH_VIDEO].active && a->vring && vring_evict(a, CH_VIDEO)) {
+                a->lg("AA fragment storage exhausted ch=%d", ch);
+                return -2;
+            }
             if (fl & F_ENC) {
                 if (!a->ssl) {
                     /* Connect again after Disconnect without re-plugging: the phone may
                        still send encrypted frames of the old session. Drop them instead of
                        failing the new session. */
-                    a->rx_off += hdr + sz;
-                    if (a->rx_off == a->rxn) a->rx_off = a->rxn = 0;
+                    rx_consume(a, hdr + sz);
                     a->lg("V60 skipped stale encrypted frame before TLS");
                     g_aa_stale_frames++;
                     continue;
@@ -246,8 +301,22 @@ static int read_msg(aa_t *a, int timeout_ms)
             if (single) {
                 a->msg = a->single;
                 a->msgn = 0;
+                if (ch == CH_VIDEO && !a->frag[CH_VIDEO].active && vring_take(a, sz))
+                    { a->msg = a->vring; cap = a->vring_cap - 1; }
             } else {
-                if (fl & F_FIRST) {
+                if ((fl & F_FIRST) && ch == CH_VIDEO) {
+                    size_t total = ((size_t)f[4] << 24) | ((size_t)f[5] << 16) | ((size_t)f[6] << 8) | f[7];
+                    a->vring = NULL;
+                    if (total <= RXCAP) (void)vring_take(a, total + 16384);
+                }
+                if (ch == CH_VIDEO && a->vring) {
+                    if (fl & F_FIRST) {
+                        if (a->frag[ch].active) a->lg("AA restarted fragment ch=%d", ch);
+                        else a->pending++;
+                        a->frag[ch].active = 1;
+                        a->frag[ch].n = 0;
+                    }
+                } else if (fl & F_FIRST) {
                     if (!a->frag[ch].data) {
                         if (a->allocated >= 8 || !(a->frag[ch].data = malloc(RXCAP + 1))) {
                             a->lg("AA fragment storage exhausted ch=%d", ch);
@@ -263,7 +332,8 @@ static int read_msg(aa_t *a, int timeout_ms)
                     a->lg("AA orphan fragment ch=%d flags=%02x", ch, fl);
                     return -2;
                 }
-                a->msg = a->frag[ch].data;
+                if (ch == CH_VIDEO && a->vring) { a->msg = a->vring; cap = a->vring_cap - 1; }
+                else a->msg = a->frag[ch].data;
                 a->msgn = a->frag[ch].n;
             }
             if (ch == CH_VIDEO && (fl & F_FIRST)) {
@@ -272,28 +342,47 @@ static int read_msg(aa_t *a, int timeout_ms)
             }
             if (fl & F_ENC) {
                 unsigned long long t0 = ch == CH_VIDEO ? mono_us() : 0;
-                /* Let the TLS BIO read directly from the assembled USB frame.
-                   The handshake and any leftover bytes still use owned storage. */
+                const unsigned char *pl = f + hdr;
+                size_t left = sz;
                 if (!a->tin_w) {
-                    a->tin_view = rxp + hdr;
-                    a->tin_w = sz;
-                } else tin_push(a, rxp + hdr, sz);
-                for (;;) {
-                    int r = mbedtls_ssl_read(a->ssl, a->msg + a->msgn, cap + 1 - a->msgn);
-                    if (r > 0) {
-                        a->msgn += (size_t)r;
-                        if (a->msgn > cap) { a->tin_view = NULL; a->lg("AA rx overflow ch=%d", ch); return -2; }
-                        continue;
-                    }
-                    if (r == MBEDTLS_ERR_SSL_WANT_READ) {
-                        if (a->tin_view && a->tin_w > a->tin_r)
-                            memcpy(a->tin + a->tin_r, a->tin_view + a->tin_r, a->tin_w - a->tin_r);
+                    /* Whole GCM records: decrypt straight from rx into the message. */
+                    size_t outn, used;
+                    int d = aa_tls_rx_direct(a->ssl, pl, left, a->msg + a->msgn, cap + 1 - a->msgn, &outn, &used);
+                    a->msgn += outn;
+                    a->mv_direct += outn;
+                    if (d == AA_TLS_RX_OVERFLOW || a->msgn > cap) { a->lg("AA rx overflow ch=%d", ch); return -2; }
+                    if (d < 0) { a->lg("AA decrypt direct: bad record MAC ch=%d", ch); return -4; }
+                    pl += used;
+                    left -= used;
+                }
+                if (left) {
+                    size_t before = a->msgn;
+                    /* Let the TLS BIO read directly from the assembled USB frame.
+                       The handshake and any leftover bytes still use owned storage. */
+                    if (!a->tin_w) {
+                        a->tin_view = pl;
+                        a->tin_w = left;
+                    } else tin_push(a, pl, left);
+                    for (;;) {
+                        int r = mbedtls_ssl_read(a->ssl, a->msg + a->msgn, cap + 1 - a->msgn);
+                        if (r > 0) {
+                            a->msgn += (size_t)r;
+                            if (a->msgn > cap) { a->tin_view = NULL; a->lg("AA rx overflow ch=%d", ch); return -2; }
+                            continue;
+                        }
+                        if (r == MBEDTLS_ERR_SSL_WANT_READ) {
+                            if (a->tin_view && a->tin_w > a->tin_r) {
+                                memcpy(a->tin + a->tin_r, a->tin_view + a->tin_r, a->tin_w - a->tin_r);
+                                a->mv_tin += a->tin_w - a->tin_r;
+                            }
+                            a->tin_view = NULL;
+                            break;
+                        }
                         a->tin_view = NULL;
-                        break;
+                        { char e[96]; mbedtls_strerror(r, e, sizeof e); a->lg("AA decrypt -0x%04x %s", -r, e); }
+                        return -4;
                     }
-                    a->tin_view = NULL;
-                    { char e[96]; mbedtls_strerror(r, e, sizeof e); a->lg("AA decrypt -0x%04x %s", -r, e); }
-                    return -4;
+                    a->mv_mbed += a->msgn - before;
                 }
                 if (ch == CH_VIDEO) {
                     if (single) a->tls_us = mono_us() - t0;
@@ -301,13 +390,15 @@ static int read_msg(aa_t *a, int timeout_ms)
                 }
             } else {
                 if (a->msgn + sz > cap) { a->lg("AA rx overflow"); return -2; }
-                memcpy(a->msg + a->msgn, rxp + hdr, sz);
+                memcpy(a->msg + a->msgn, f + hdr, sz);
                 a->msgn += sz;
             }
-            a->rx_off += hdr + sz;
-            if (a->rx_off == a->rxn) a->rx_off = a->rxn = 0;
+            rx_consume(a, hdr + sz);
             a->msg_ch = ch; a->msg_flags = fl;
-            if (single) return 1;
+            if (single) {
+                if (ch == CH_VIDEO && a->msg == a->vring) a->vring = NULL;
+                return 1;
+            }
             if (fl & F_LAST) {
                 if (ch == CH_VIDEO) {
                     a->video_first = a->frag_first;
@@ -316,6 +407,7 @@ static int read_msg(aa_t *a, int timeout_ms)
                 a->frag[ch].active = 0;
                 a->frag[ch].n = 0;
                 a->pending--;
+                if (ch == CH_VIDEO) a->vring = NULL;   /* av_push publishes or releases it */
                 return 1;
             }
             a->frag[ch].n = a->msgn;
@@ -331,13 +423,13 @@ static int read_msg(aa_t *a, int timeout_ms)
                 if (now >= deadline) return 0;
                 slice = ((unsigned)(deadline - now) + 999u) / 1000u;
             }
-            if (a->rx_off > 0 && sizeof a->rx - a->rxn < 65544u) {
-                size_t rem = a->rxn - a->rx_off;
-                if (rem) memmove(a->rx, a->rx + a->rx_off, rem);
-                a->rx_off = 0;
-                a->rxn = rem;
+            if (a->rxr && RXCAP - a->rxr - a->rxn < RX_COMPACT_AT) {
+                memmove(a->rx, a->rx + a->rxr, a->rxn);
+                a->mv_rxmove += a->rxn;
+                a->mv_compact_n++;
+                a->rxr = 0;
             }
-            r = a->t->recv(a->t->ctx, a->rx + a->rxn, (int)(sizeof a->rx - a->rxn), slice);
+            r = a->t->recv(a->t->ctx, a->rx + a->rxr + a->rxn, (int)(RXCAP - a->rxr - a->rxn), slice);
             if (r < 0) { a->lg("AA transport recv error %d", r); return -1; }
             if (r == 0) {
                 if (deadline) return 0;
@@ -508,10 +600,11 @@ static int daynight_cfg(void)
     if (access(AAP_CARNIGHT_ON, F_OK) == 0) return 2;
     return -1;
 }
+static int vack_maxfps(void);
 static int send_sd_response(aa_t *a)
 {
     pb_t sd, ch, sub, cfg, item;
-    unsigned mw, mh, dpi; int vfile, rhd = driver_right(), dn;
+    unsigned mw, mh, dpi; int vfile, rhd = driver_right(), dn, maxfps = vack_maxfps(), fps60;
     g_gps_off = gps_off();
     dn = daynight_cfg();
     g_night_on = dn >= 0;
@@ -538,9 +631,10 @@ static int send_sd_response(aa_t *a)
         a->lg("AA HD 1280x720/30 UI 1280x480 top 180dpi");
     }
 #endif
+    fps60 = !a->hd && (maxfps == 0 || maxfps > 30);
     memset(&ch, 0, sizeof ch); memset(&sub, 0, sizeof sub); memset(&cfg, 0, sizeof cfg);
-    /* v19: field 2 frame_rate 2 = 30 fps (1 = 60 fps, what v13-v18 requested). */
-    pb_u(&cfg, 1, a->hd ? 2 : 1); pb_u(&cfg, 2, 2); pb_u(&cfg, 3, mw); pb_u(&cfg, 4, mh); pb_u(&cfg, 5, dpi);
+    /* v19: field 2 frame_rate 2 = 30 fps (1 = 60 fps when maxfps.txt requests >30 or 0 on SD). */
+    pb_u(&cfg, 1, a->hd ? 2 : 1); pb_u(&cfg, 2, fps60 ? 1 : 2); pb_u(&cfg, 3, mw); pb_u(&cfg, 4, mh); pb_u(&cfg, 5, dpi);
     /* VideoConfiguration field 11 ui_config { 1 margins { 2 bottom, 4 right } }: AA puts
        its UI area in the top-left corner instead of centring it. */
     if (!vfile || g_video_topleft) {
@@ -574,7 +668,7 @@ static int send_sd_response(aa_t *a)
         a->lg("AA SERVICE_DISCOVERY_RESPONSE send failed");return -1;
     }
     a->lg("AA tx SERVICE_DISCOVERY_RESPONSE %u bytes (input/sensor/video + %s%sspeech/system + mic descriptor; capture unavailable)", (unsigned)sd.n, g_usb_media ? (g_aac ? "AAC-LC media(v56)/" : "PCM media/") : "", "PCM ");
-    a->lg("AA video margins %u x %u (UI %u x %u), dpi %u, driver %s, %s", mw, mh, (a->hd ? 1280u : 800u) - mw, (a->hd ? 720u : 480u) - mh, dpi, rhd ? "right" : "left", a->hd ? "HD (top-left)" : vfile ? (g_video_topleft ? "video.txt (top-left)" : "video.txt (centred)") : "built-in (top-left)");
+    a->lg("AA video margins %u x %u (UI %u x %u), dpi %u, %dfps (maxfps=%d), driver %s, %s", mw, mh, (a->hd ? 1280u : 800u) - mw, (a->hd ? 720u : 480u) - mh, dpi, fps60 ? 60 : 30, maxfps, rhd ? "right" : "left", a->hd ? "HD (top-left)" : vfile ? (g_video_topleft ? "video.txt (top-left)" : "video.txt (centred)") : "built-in (top-left)");
     a->lg("V17 BT1 media %s", g_usb_media ? "over USB ch4 -> DSP (default v54)" : "NOT announced (BT Audio mode): phone uses Bluetooth A2DP");
     return 0;
 }
@@ -598,16 +692,25 @@ static void send_sensor_events(aa_t *a)
 #define VACK_MAX 2
 #define VACK_HOLD_US 60000ULL
 #define VACK_MAXFPS_FILE "/mnt/hbdebug/aap/maxfps.txt"
+#define VACK_FPS30_FILE  "/mnt/hbdebug/aap/fps30.on"
 static unsigned g_vack_pend;
 static unsigned long g_vack_held, g_vack_forced, g_vack_sent, g_vack_busy;
 static unsigned long long g_vack_since, g_vack_due;
 static unsigned g_vack_period;
 
-static void vack_init(aa_t *a)
+static int vack_maxfps(void)
 {
     int fps = 25, v;
-    FILE *f = fopen(VACK_MAXFPS_FILE, "r");
+    FILE *f = fopen(VACK_FPS30_FILE, "r");
+    if (f) { fps = 30; fclose(f); }
+    f = fopen(VACK_MAXFPS_FILE, "r");
     if (f) { if (fscanf(f, "%d", &v) == 1 && (v == 0 || (v >= 5 && v <= 60))) fps = v; fclose(f); }
+    return fps;
+}
+
+static void vack_init(aa_t *a)
+{
+    int fps = vack_maxfps();
     g_vack_period = fps ? (1000000u + fps / 2) / fps : 0;
     g_vack_due = g_vack_since = 0;
     g_vack_pend = g_vack_held = g_vack_forced = g_vack_sent = g_vack_busy = 0;
@@ -683,11 +786,20 @@ static int on_video(aa_t *a, int id, const unsigned char *p, size_t n)
         a->big_tls += a->tls_us;
         a->big_bytes += n;
         if (++a->big_count == 20) {
-            a->lg("VRX >=16KiB n=20 avg_bytes=%lu first_frag_to_dispatch_us=%lu tls_us=%lu push_us=%lu",
+            a->lg("VRX >=16KiB n=20 avg_bytes=%lu first_frag_to_dispatch_us=%lu tls_us=%lu push_us=%lu tls_ns_per_byte=%lu",
                   a->big_bytes/20, (unsigned long)(a->big_span/20),
-                  (unsigned long)(a->big_tls/20), (unsigned long)(a->big_push/20));
+                  (unsigned long)(a->big_tls/20), (unsigned long)(a->big_push/20),
+                  a->big_bytes ? (unsigned long)(a->big_tls * 1000ULL / a->big_bytes) : 0UL);
+            /* All channels since the previous line, in KiB. */
+            a->lg("VMOVE KiB direct=%lu mbedtls=%lu rx_compact=%lu (%lu times) tin=%lu ring_inplace=%lu ring_copy=%lu ring_staged=%lu",
+                  (unsigned long)(a->mv_direct >> 10), (unsigned long)(a->mv_mbed >> 10),
+                  (unsigned long)(a->mv_rxmove >> 10), (unsigned long)a->mv_compact_n,
+                  (unsigned long)(a->mv_tin >> 10), (unsigned long)(av_mv_inplace >> 10),
+                  (unsigned long)(av_mv_copied >> 10), (unsigned long)(av_mv_staged >> 10));
+            av_mv_inplace = av_mv_copied = av_mv_staged = 0;
             a->big_count = a->big_bytes = 0;
             a->big_push = a->big_span = a->big_tls = 0;
+            a->mv_direct = a->mv_mbed = a->mv_rxmove = a->mv_compact_n = a->mv_tin = 0;
         }
     }
     if (rc == -2 || rc == -3) {
@@ -1071,6 +1183,8 @@ int aa_session(aa_transport_t *t, const aa_pki_t *pki, aa_log_fn lg, aa_status_f
     if (rc != 0) { lg("AA TLS did not finish"); goto out; }
     lg("AA TLS_OK %s %s verify=0x%x", mbedtls_ssl_get_version(&ssl), mbedtls_ssl_get_ciphersuite(&ssl),
        (unsigned)mbedtls_ssl_get_verify_result(&ssl));
+    (void)aa_gcm_fast_init();
+    lg("AA GCM receive kernel: %s", aa_gcm_kernel());
     stage = 2;
     snprintf(summary, sn, "TLS OK %s", mbedtls_ssl_get_ciphersuite(&ssl));
 

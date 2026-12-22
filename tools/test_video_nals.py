@@ -71,11 +71,55 @@ int main(void) {
  assert(!av_native_begin(8,0,1));
  r->wpos=r->size-32;r->rpos=64;
  assert(av_native_begin(8,1,1));av_native_commit();assert(!r->wpos);
+ /* In place: an IDR message (ts + SPS + PPS + IDR + P slice, 4-byte start codes)
+    assembled at the reservation becomes the record payload without a copy. */
+ {
+  static const unsigned char sps[]={0x67,66,2,31},pps[]={0x68,1};
+  unsigned char *res,*p; size_t m=0,k; unsigned char msg[64];
+  n.live=1;r->wpos=r->rpos=0;r->frames_in=r->frames_drop=r->frames_done=0;
+  memset(msg,0,8);m=8;
+  msg[m++]=0;msg[m++]=0;msg[m++]=0;msg[m++]=1;memcpy(msg+m,sps,4);m+=4;
+  msg[m++]=0;msg[m++]=0;msg[m++]=0;msg[m++]=1;memcpy(msg+m,pps,2);m+=2;
+  msg[m++]=0;msg[m++]=0;msg[m++]=0;msg[m++]=1;msg[m++]=0x65;msg[m++]=0x88;msg[m++]=0x84;
+  msg[m++]=0;msg[m++]=0;msg[m++]=0;msg[m++]=1;msg[m++]=0x41;msg[m++]=0x9a;
+  res=av_native_reserve(4096);assert(res && res==base+sizeof(ring_rec));
+  memcpy(res-8,msg,m);
+  av_mv_inplace=av_mv_copied=av_mv_staged=0;
+  assert(!av_push(0,res-8,m) && av_native_backlog()==1);
+  assert(av_mv_inplace==m-8 && !av_mv_copied && !av_mv_staged);
+  memcpy(&pkt,base,sizeof pkt);assert(pkt.kind==REC_FRAME && pkt.idr && pkt.len==m-8);
+  p=base+sizeof pkt;
+  /* SPS -> filler of the same size, PPS -> filler, IDR + P with lengths */
+  assert(!p[0]&&!p[1]&&!p[2]&&p[3]==4 && p[4]==12 && p[5]==0xff && p[6]==0xff && p[7]==0x80);
+  assert(!p[8]&&!p[9]&&!p[10]&&p[11]==2 && p[12]==12 && p[13]==0x80);
+  assert(!p[14]&&!p[15]&&!p[16]&&p[17]==3 && p[18]==0x65 && p[20]==0x84);
+  assert(!p[21]&&!p[22]&&!p[23]&&p[24]==2 && p[25]==0x41);
+  r->rpos=r->wpos;r->frames_done++;
+  /* 3-byte start code: staged, then the normal copy path (same output as av_push). */
+  k=8;memset(msg,0,8);msg[k++]=0;msg[k++]=0;msg[k++]=1;msg[k++]=0x41;msg[k++]=0x9b;
+  res=av_native_reserve(4096);assert(res);
+  memcpy(res-8,msg,k);
+  assert(!av_push(0,res-8,k) && av_mv_staged==k-8 && av_mv_copied==6);
+  memcpy(&pkt,base+r->rpos,sizeof pkt);assert(pkt.len==6);
+  p=base+r->rpos+sizeof pkt;assert(!p[0]&&!p[1]&&!p[2]&&p[3]==2&&p[4]==0x41&&p[5]==0x9b);
+  r->rpos=r->wpos;r->frames_done++;
+  /* A copy-path record while a reservation is open takes its space; the
+     reservation is gone and av_push no longer treats that memory as its own. */
+  res=av_native_reserve(4096);assert(res);
+  assert(av_native_begin(4,1,1));av_native_commit();
+  assert(!av_native_reserved(res,10));
+  r->rpos=r->wpos;r->frames_done++;
+  /* P frame while the ring waits for an IDR: dropped as with av_native_begin. */
+  k=8;memset(msg,0,8);msg[k++]=0;msg[k++]=0;msg[k++]=0;msg[k++]=1;msg[k++]=0x41;msg[k++]=0x9c;
+  n.need_idr=1;res=av_native_reserve(4096);memcpy(res-8,msg,k);
+  { uint32_t d0=r->frames_drop,w0=r->wpos; assert(!av_push(0,res-8,k) && r->frames_drop==d0+1 && r->wpos==w0); }
+  assert(!av_native_reserved(res,1));
+ }
  av_close();free(r);
 }
 """
 with tempfile.TemporaryDirectory() as tmp:
     exe=Path(tmp)/'video.exe'
-    subprocess.run(['gcc','-O2','-pthread','-I',src,'-x','c','-','-o',exe],cwd=tmp,input=code.encode(),check=True)
+    subprocess.run(['gcc','-O2','-pthread','-static','-I',src,'-x','c','-','-o',exe],cwd=tmp,input=code.encode(),check=True)
     subprocess.run([exe],check=True)
 print("PASS 524288 start-code comparisons and 1..65 NALs including SPS/PPS and IDR")

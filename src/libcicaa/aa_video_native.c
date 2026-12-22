@@ -15,6 +15,8 @@
 static struct {
     uint32_t next_wpos; int live; aa_log_fn log; ring_hdr *r; int need_idr;
     unsigned long logged_drop;
+    /* In-place reservation: payload space at res_w, header written on commit. */
+    uint32_t res_w, res_cap; unsigned char *res; uint32_t res_wrap_at; int res_wrap;
 } n;
 static uint64_t now_us(void)
 {
@@ -33,32 +35,85 @@ void av_native_config(const unsigned char *data,size_t size)
 }
 /* av_push holds the producer lock through commit. Keep a four-byte gap
  * so that empty and full cannot have the same indices. */
-unsigned char *av_native_begin(size_t size,int idr,uint64_t received_us)
+/* Where a record of need bytes fits, or -1. *wrap: a REC_WRAP marker goes at the old wpos. */
+static int place(uint32_t need,uint32_t *at,int *wrap)
 {
     ring_hdr *r=n.r;
-    ring_rec h;
-    uint32_t need=(uint32_t)((sizeof h+size+3)&~3u), w=r->wpos, rd=r->rpos;
-    unsigned char *data=(unsigned char *)(r+1);
-    if((n.need_idr && !idr) || !r->reader_pid || need>r->size/2) goto drop;
+    uint32_t w=r->wpos, rd=r->rpos;
+    *wrap=0;
+    if(need>r->size/2) return -1;
     if(w>=rd) {
         if(need+(rd==0?4u:0u)>r->size-w) {
-            uint32_t m=REC_WRAP;
-            if(need+4>rd) goto drop;
-            memcpy(data+w,&m,4);w=0;
+            if(need+4>rd) return -1;
+            *wrap=1;w=0;
         }
-    } else if(need+4>rd-w) goto drop;
-    memset(&h,0,sizeof h);h.kind=REC_FRAME;h.len=(uint32_t)size;h.idr=idr;
-    h.pts_us=received_us ? received_us : now_us();
-    memcpy(data+w,&h,sizeof h);
-    n.next_wpos=w+need==r->size ? 0 : w+need;
-    return data+w+sizeof h;
-drop:
+    } else if(need+4>rd-w) return -1;
+    *at=w;
+    return 0;
+}
+static void drop(void)
+{
+    ring_hdr *r=n.r;
     r->frames_drop++;r->frames_in++;n.need_idr=1;
     if(r->reader_pid && r->frames_drop-n.logged_drop>=30 && n.log){
         n.logged_drop=r->frames_drop;
         n.log("V47 ring: drops=%u",(unsigned)r->frames_drop);
     }
-    return NULL;
+}
+static unsigned char *put_header(uint32_t w,int wrap,size_t size,int idr,uint64_t received_us)
+{
+    ring_hdr *r=n.r;
+    ring_rec h;
+    uint32_t need=(uint32_t)((sizeof h+size+3)&~3u);
+    unsigned char *data=(unsigned char *)(r+1);
+    if(wrap){uint32_t m=REC_WRAP;memcpy(data+r->wpos,&m,4);}
+    memset(&h,0,sizeof h);h.kind=REC_FRAME;h.len=(uint32_t)size;h.idr=idr;
+    h.pts_us=received_us ? received_us : now_us();
+    memcpy(data+w,&h,sizeof h);
+    n.next_wpos=w+need==r->size ? 0 : w+need;
+    return data+w+sizeof h;
+}
+unsigned char *av_native_begin(size_t size,int idr,uint64_t received_us)
+{
+    ring_hdr *r=n.r;
+    uint32_t w; int wrap;
+    n.res=NULL;      /* a copy-path record takes the space of any reservation */
+    if((n.need_idr && !idr) || !r->reader_pid ||
+       place((uint32_t)((sizeof(ring_rec)+size+3)&~3u),&w,&wrap)) { drop(); return NULL; }
+    return put_header(w,wrap,size,idr,received_us);
+}
+/* Space for a record of at most cap payload bytes, written in place by the
+ * caller before av_native_commit_at(). Nothing is published or counted. */
+unsigned char *av_native_reserve(size_t cap)
+{
+    ring_hdr *r=n.r;
+    uint32_t w; int wrap;
+    n.res=NULL;
+    if(!r || !n.live || !r->reader_pid || cap>r->size/2 ||
+       place((uint32_t)((sizeof(ring_rec)+cap+3)&~3u),&w,&wrap)) return NULL;
+    n.res_w=w; n.res_wrap=wrap; n.res_cap=(uint32_t)cap;
+    n.res=(unsigned char *)(r+1)+w+sizeof(ring_rec);
+    return n.res;
+}
+/* 2: p..p+size is the live reservation's payload from its first byte;
+ * 1: it overlaps the reservation (its header space included) otherwise; 0: not at all. */
+int av_native_reserved(const unsigned char *p,size_t size)
+{
+    if(!n.res || p+size<=n.res-sizeof(ring_rec) || p>=n.res+n.res_cap) return 0;
+    return p==n.res && size<=n.res_cap ? 2 : 1;
+}
+void av_native_release(void) { n.res=NULL; }
+/* Publish the reserved payload (it starts at the reservation) under the same
+ * rules as av_native_begin: 0 published, -1 dropped. */
+int av_native_commit_at(size_t size,int idr,uint64_t received_us)
+{
+    ring_hdr *r=n.r;
+    if(!n.res || size>n.res_cap) return -1;
+    n.res=NULL;
+    if((n.need_idr && !idr) || !r->reader_pid) { drop(); return -1; }
+    (void)put_header(n.res_w,n.res_wrap,size,idr,received_us);
+    av_native_commit();
+    return 0;
 }
 void av_native_commit(void)
 {

@@ -40,7 +40,13 @@ static int mbedtls_ssl_read(int *ssl, unsigned char *p, size_t cap) {
     return bio_recv(&a,p,cap>1024?1024:cap);
 }
 static void mbedtls_strerror(int r, char *s, size_t n) { *s=0; }
-""" + section(core, "static int read_msg(", "static int verify_any") + r"""
+enum { AA_TLS_RX_FALLBACK = 1, AA_TLS_RX_OVERFLOW = -1, AA_TLS_RX_BAD_MAC = -2 };
+static int aa_tls_rx_direct(int *ssl, const unsigned char *in, size_t n, unsigned char *out,
+                            size_t cap, size_t *outn, size_t *used) { *outn=*used=0; return AA_TLS_RX_FALLBACK; }
+static unsigned char ring[600000]; static int ring_on;
+static unsigned char *av_native_reserve(size_t cap) { return ring_on && cap <= 500000 ? ring + 64 : NULL; }
+static void av_native_release(void) {}
+""" + section(core, "#define VRING_LEAD", "static int verify_any") + r"""
 static struct { volatile uint32_t *mbx; uint32_t session; } cpr;
 static unsigned long g_pts_clamped;
 """ + section("cicaalive/cpr.inc", "static int cpr_clock(", "/* pictures the DSP skipped") + section(
@@ -48,9 +54,10 @@ static unsigned long g_pts_clamped;
 ) + r"""
 static void frame(int ch, int fl, size_t n, unsigned char value) {
     size_t hdr=(fl&3)==F_FIRST ? 8:4;
-    unsigned char *p=a.rx+a.rxn;
-    assert(n<=65535 && a.rxn+hdr+n<=RXCAP);
+    unsigned char *p=a.rx+a.rxr+a.rxn;
+    assert(n<=65535 && a.rxr+a.rxn+hdr+n<=RXCAP);
     p[0]=ch; p[1]=fl; p[2]=n>>8; p[3]=n;
+    if(hdr==8) { p[4]=0; p[5]=0; p[6]=0xc0; p[7]=0; }   /* total 49152 */
     memset(p+hdr,value,n); a.rxn+=hdr+n;
 }
 int main(void) {
@@ -99,6 +106,22 @@ int main(void) {
         frame(3,10,i,1);
         assert(read_msg(&a,0)==(i?-2:1));
     }
+    /* Video assembled in the shared ring: base 10 bytes before the reservation. */
+    a.rxn=0; ring_on=1; a.vfd=a.cfd=-1;
+    frame(3,9,16000,'R'); frame(3,8,16000,'S'); frame(3,10,100,'T');
+    assert(read_msg(&a,0)==1 && a.msg==ring+54 && a.msgn==32100 && !a.vring && !a.pending);
+    for(i=0;i<32100;i++) assert(a.msg[i]==(i<16000?'R':i<32000?'S':'T'));
+    /* A video single while a ring fragment is open: the fragment moves to owned storage. */
+    frame(3,9,16000,'U');
+    assert(read_msg(&a,0)==0 && a.vring==ring+54);
+    frame(3,11,5,'V');
+    assert(read_msg(&a,0)==1 && a.msg==a.single && a.msgn==5 && a.msg[4]=='V' && !a.vring);
+    frame(3,10,10,'W');
+    assert(read_msg(&a,0)==1 && a.msg==a.frag[3].data && a.msgn==16010 && a.msg[15999]=='U' && a.msg[16000]=='W');
+    /* A video single on its own goes to the ring too. */
+    frame(3,11,7,'Z');
+    assert(read_msg(&a,0)==1 && a.msg==ring+54 && a.msgn==7 && a.msg[6]=='Z' && !a.vring);
+    ring_on=0;
     for(i=0;i<256;i++) free(a.frag[i].data);
     cpr.mbx=mb; cpr.session=k[14]=1; k[0]=0x44435043; k[1]=2; k[5]=1080000;
     assert(limit_video_pts(&lim,30000000,40000)==24040000);
@@ -109,7 +132,7 @@ int main(void) {
     assert(limit_video_pts(&lim,20000000,40000)==20000000);
     cpr.session++;
     assert(limit_video_pts(&lim,30120000,40000)==30120000);
-    puts("PASS interleaving, timeouts, stale/orphan frames, bounds, clock fallback and reset");
+    puts("PASS interleaving, timeouts, stale/orphan frames, bounds, ring assembly, clock fallback and reset");
 }
 """
 

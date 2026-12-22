@@ -145,18 +145,22 @@ def build_libcicaa(t, b, mbedtls):
     patched = patched_sources(b, mbedtls)
     srcs = [patched.get(f.name, f) for f in sorted((mbedtls / 'library').glob('*.c'))
             if f.name not in ('net_sockets.c', 'timing.c')]
-    srcs += [SRC / 'libcicaa' / (n + '.c') for n in ('aa_core', 'aa_usb_qnx', 'aa_usb_recover', 'cicaa', 'aa_video', 'aa_video_native')]
+    srcs += [SRC / 'libcicaa' / (n + '.c') for n in ('aa_core', 'aa_tls_rx', 'aa_gcm_fast', 'aa_usb_qnx', 'aa_usb_recover', 'cicaa', 'aa_video', 'aa_video_native')]
     objs = []
     cfg = (SRC / 'libcicaa/cicaa_config.h').stat().st_mtime   # mbed TLS objects depend on it
     for f in srcs:
         o = obj / (f.stem + '.o')
         own = f.parent.name == 'libcicaa'
         # Optimize only the per-block TLS path. Rebuild when flags change.
-        hot = f.name in ('aes.c', 'gcm.c', 'block_cipher.c')
+        hot = f.name in ('aes.c', 'gcm.c', 'block_cipher.c', 'aa_gcm_fast.c')
         opts = ['-O3', '-fomit-frame-pointer', '-fno-strict-aliasing'] if hot else []
         if hot or not o.exists() or o.stat().st_mtime < max(f.stat().st_mtime, cfg) or f in patched.values() or own:
-            t.run('ntosh-gcc-3.3.5', flags + opts + ['-c', f, '-o', o], quiet=not own)
+            t.run('ntosh-gcc-3.3.5', flags + opts + ['-DAA_GCM_SH4_ASM', '-c', f, '-o', o], quiet=not own)
         objs.append(o)
+    # SH-4 AES-GCM block kernel; aa_gcm_fast.c uses it only after it matches mbedTLS at run time.
+    o = obj / 'aa_gcm_sh4.o'
+    t.run('ntosh-as', ['-little', '-o', o, SRC / 'libcicaa' / 'aa_gcm_sh4.s'])
+    objs.append(o)
     lib = b / 'libcicaa.so'
     t.run('ntosh-gcc-3.3.5', ['-m4', '-ml', '-shared', '-Wl,-z,defs', '-Wl,-soname,libcicaa.so', '-o', lib] + objs + ['-lusbdi', '-lasound', '-lc'])
     t.run('ntosh-strip', ['--strip-unneeded', lib])

@@ -24,6 +24,11 @@ static size_t nsps,npps;
 static aa_log_fn logger;
 /* why the last av_push failed (static strings; read on the session thread right after) */
 static const char *rej="";
+/* Bytes written to the shared ring per path (aa_core logs and resets them). */
+unsigned long long av_mv_inplace,av_mv_copied,av_mv_staged;
+/* A reserved message that cannot be converted in place is staged here first:
+   the copy path writes into the same ring space it reads from. */
+static unsigned char stage[AV_LIMIT];
 const char *av_reject_reason(void) { return rej; }
 void av_fail(const char *why) {
  pthread_mutex_lock(&lock); error=1; pthread_mutex_unlock(&lock);
@@ -58,7 +63,11 @@ int av_push(int id,const unsigned char *in,size_t n) {
  /* Cache validated payload offsets. Very fragmented pictures still use
     the original bounded second pass, with no change to the NAL limit. */
  struct { size_t begin,len; } nal[32];
- unsigned nn=0;
+ struct { size_t begin,len; } par[4];
+ unsigned nn=0,npar=0;
+ /* In place: every NAL keeps its size (4-byte start code -> 4-byte length,
+    SPS/PPS -> filler NAL), so the Annex-B bytes become the record payload. */
+ int inres,inplace;
  unsigned char tsps[AV_PARAM],tpps[AV_PARAM]; size_t sn,pn,off,prefix,pos,next,np,len,total=0;
  uint64_t received_us=0; int changed=0,saw_params=0,vcl=0,idr=0,rc=-1;
  unsigned char *dst;
@@ -70,27 +79,33 @@ int av_push(int id,const unsigned char *in,size_t n) {
  if(!in || (id!=0 && id!=1) || n>AV_LIMIT) return -1;
  off=id==0?8:0;if(n<=off)return -1;
  in+=off;n-=off;
+ inres=av_native_reserved(in-off,n+off);
+ inplace=inres && av_native_reserved(in,n)==2;
  pthread_mutex_lock(&lock);
  if(!opened || error){rej="closed";rc=-1;goto done;};
  sn=nsps;pn=npps;memcpy(tsps,sps,sn);memcpy(tpps,pps,pn);
  pos=startcode(in,n,0,&prefix);if(pos==n){rej="no start code";rc=-2;goto done;};
+ if(pos)inplace=0;
  {size_t j;for(j=0;j<pos;j++)if(in[j]){rej="junk before start code";rc=-2;goto done;};}
  /* Validate whole message and stage parameter changes before touching queue. */
  while(pos<n) {
   size_t begin=pos+prefix;unsigned type;
   next=startcode(in,n,begin,&np);len=next-begin;
   while(len && in[begin+len-1]==0)len--;
+  if(prefix!=4 || len!=next-begin)inplace=0;
   if(!len || (in[begin]&0x80)){rej="bad NAL header";rc=-2;goto done;};
   type=in[begin]&31;if(!type || type>23){rej="bad NAL type";rc=-2;goto done;};
   if(type==7 || type==8) {
    saw_params=1;
    if(len>AV_PARAM || len<(type==7?4u:2u)){rej="bad SPS/PPS size";rc=-2;goto done;};
+   if(npar<4){par[npar].begin=begin;par[npar].len=len;}
+   if(++npar>4)inplace=0;
    if(type==7) {if(sn!=len || memcmp(tsps,in+begin,len))changed=1;memcpy(tsps,in+begin,len);sn=len;}
    else {if(pn!=len || memcmp(tpps,in+begin,len))changed=1;memcpy(tpps,in+begin,len);pn=len;}
   } else {
    if(len>AV_LIMIT-4 || total>AV_LIMIT-4-len){rej="too big";rc=-2;goto done;};
    if(nn<32) {nal[nn].begin=begin;nal[nn].len=len;}
-   ++nn;
+   if(++nn>32)inplace=0;
    total+=4+len;
    if(type>=1 && type<=5)vcl=1;
    if(type==5)idr=1;
@@ -128,6 +143,26 @@ int av_push(int id,const unsigned char *in,size_t n) {
   memcpy(sps,tsps,sn);nsps=sn;memcpy(pps,tpps,pn);npps=pn;need_idr=1;
  }
  if(vcl)need_idr=0; /* backend separately gates recovery after a ring drop */
+ if(vcl && inplace) {
+  unsigned char *w=(unsigned char *)in;
+  unsigned j;
+  for(j=0;j<nn;j++) {
+   size_t b=nal[j].begin,l=nal[j].len;
+   w[b-4]=(unsigned char)(l>>24);w[b-3]=(unsigned char)(l>>16);w[b-2]=(unsigned char)(l>>8);w[b-1]=(unsigned char)l;
+  }
+  for(j=0;j<npar;j++) {   /* filler NAL as the DSP ring padding: type 12, 0xff..., 0x80 */
+   size_t b=par[j].begin,l=par[j].len;
+   w[b-4]=(unsigned char)(l>>24);w[b-3]=(unsigned char)(l>>16);w[b-2]=(unsigned char)(l>>8);w[b-1]=(unsigned char)l;
+   w[b]=12;memset(w+b+1,0xff,l-2);w[b+l-1]=0x80;
+  }
+  if(!av_native_commit_at(n,idr,received_us))av_mv_inplace+=n;
+  rc=0;goto done;
+ }
+ if(vcl && inres) {   /* reserved but not convertible: stage, then the copy path */
+  memcpy(stage,in,n);av_mv_staged+=n;
+  in=stage;
+  av_native_release();
+ }
  if(vcl && (dst=av_native_begin(total,idr,received_us))!=NULL) {
   size_t used=0;
   if(nn>32) pos=startcode(in,n,0,&prefix);
@@ -150,9 +185,11 @@ int av_push(int id,const unsigned char *in,size_t n) {
    }
   }
   av_native_commit();
+  av_mv_copied+=used;
  }
  rc=0;
 done:
+ if(inres)av_native_release();
  if(rc==-2)need_idr=1;
  pthread_mutex_unlock(&lock);return rc;
 }

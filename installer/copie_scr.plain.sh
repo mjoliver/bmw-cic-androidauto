@@ -548,7 +548,7 @@ for N in keymap vlead_ms video driver gps dra300_ms dra300_packs maxfps daynight
  else apply_one "$F" "$DIR/$N.txt" 644 "" || echo "WARNING SETTING_FAILED $N.txt"; fi
 done
 # Flag switches (.on files): present on the stick root -> installed, missing -> removed.
-for N in segt nosvs boost rhd carnight wireless limrange; do
+for N in segt nosvs boost rhd carnight wireless limrange fps30; do
  typeset -u U=$N
  if [ -f "$USB/$N.on" ] || [ -f "$USB/$N.ON" ] || [ -f "$USB/$U.ON" ]; then
   [ -f "$DIR/$N.on" ] && echo "SWITCH_SAME $N.on" || { : > "$DIR/$N.on" && echo "SWITCH_ON $N.on"; }
@@ -596,6 +596,9 @@ settings_check() {
  echo "daynight_mode=$DNM"
  if [ -f "$DIR/wireless.on" ]; then echo "wireless_mode=on"; else echo "wireless_mode=off"; fi
  if [ -f "$DIR/limrange.on" ]; then echo "limrange=on"; else echo "limrange=off"; fi
+ MFPS=25; [ -f "$DIR/fps30.on" ] && MFPS=30
+ [ -f "$DIR/maxfps.txt" ] && read MFPS < "$DIR/maxfps.txt"
+ echo "max_fps=$MFPS"
  CT=
  for C in /opt/bin/codingtool /mnt/EFS_RO/opt/bin/codingtool; do [ -x "$C" ] && { CT=$C; break; }; done
  RH=unknown
