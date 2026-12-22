@@ -68,10 +68,21 @@ int main(void) {
     pb_str(&m, 2, "Artist Name");
     assert(pb_string(m.b, m.n - 3, 2, artist, sizeof artist, &has_a) == -1);
 
-    /* 64-bit ping varint round-trip */
-    memset(&m, 0, sizeof m);
-    pb_u64(&m, 1, 0x123456789abcdef0ULL);
-    assert(pb_uint64(m.b, m.n, 1, &st, &has_u) == 0 && has_u && st == 0x123456789abcdef0ULL);
+    /* 64-bit ping varint, signed 32-bit negative varint, and nested pb_msg round-trip */
+    {
+        pb_t sub;
+        unsigned long long s32v = 0;
+        int has_s32 = 0;
+        memset(&m, 0, sizeof m);
+        memset(&sub, 0, sizeof sub);
+        pb_u64(&m, 1, 0x123456789abcdef0ULL);
+        pb_s32(&sub, 2, -123456789);
+        pb_s32(&sub, 3, 42);
+        pb_msg(&m, 2, &sub);
+        assert(pb_uint64(m.b, m.n, 1, &st, &has_u) == 0 && has_u && st == 0x123456789abcdef0ULL);
+        assert(pb_uint64(sub.b, sub.n, 2, &s32v, &has_s32) == 0 && has_s32 && (int)(uint32_t)s32v == -123456789);
+        assert(pb_uint64(sub.b, sub.n, 3, &s32v, &has_s32) == 0 && has_s32 && s32v == 42ULL);
+    }
 
     /* 2. C64x yuvpack full-speed path bit-exactness across all 5 transforms & 8 layouts */
     static uint8_t y[16 * 34], uv[8 * 34];
