@@ -247,6 +247,10 @@ static void parse_scaling_list(c64_bs_t *bs, uint8_t *dst, uint32_t size,
             int32_t delta_scale = bs_read_se(bs);
             if (bs->err)
                 return;
+            if (delta_scale < -128 || delta_scale > 127) {
+                bs->err = 1;
+                return;
+            }
             next_scale = (last_scale + delta_scale + 256) & 255;
             if (j == 0u && next_scale == 0) {
                 *use_default = 1;
@@ -428,6 +432,7 @@ int c64avc_parse_sps(c64avc_dec_t *dec, const uint8_t *rbsp, uint32_t rbsp_len)
     uint32_t     sps_id;
     uint32_t     v;
     uint32_t     mb_w, mb_h;
+    int          top_cut = 0;
 
     if (!dec || !rbsp || rbsp_len == 0u)
         return C64AVC_ERR_PARAM;
@@ -533,13 +538,15 @@ int c64avc_parse_sps(c64avc_dec_t *dec, const uint8_t *rbsp, uint32_t rbsp_len)
     if (mb_w == 0u || mb_h == 0u || mb_w > C64AVC_MAX_MB_W || mb_h > C64AVC_MAX_MB_H)
         return C64AVC_ERR_UNSUPPORTED;
     tmp.mb_w = (uint16_t)mb_w;
-#if defined(_TMS320C6X) && !defined(C64AVC_FULL_HEIGHT)
+#if (defined(_TMS320C6X) || defined(C64AVC_TOP_CUT)) && !defined(C64AVC_FULL_HEIGHT)
     /* AA HD: the phone draws its UI in the top 1280x480 of a 1280x720 picture and leaves the
-       bottom 240 lines black (margins), and the screen shows only those 480 lines. Decode the
-       top 30 MB rows only: the picture is handled as 1280x480 everywhere (DPB, deblocking,
-       padding, MC clamp, output); macroblocks below are never parsed. */
-    if (mb_w == 80u && mb_h > C64AVC_TOP_MB_ROWS)
+       bottom 240 lines black (margins), and the screen shows only those 480 lines. Decode 32 MB
+       rows (512 lines = 480 UI + 32 margin) so P-frame blocks near y=480 never predict from
+       clamped edge pixels during vertical scroll, then crop the output back to 480 lines. */
+    if (mb_w == 80u && mb_h > C64AVC_TOP_MB_ROWS) {
         mb_h = C64AVC_TOP_MB_ROWS;
+        top_cut = 1;
+    }
 #endif
     tmp.mb_h = (uint16_t)mb_h;
 
@@ -574,6 +581,13 @@ int c64avc_parse_sps(c64avc_dec_t *dec, const uint8_t *rbsp, uint32_t rbsp_len)
         tmp.crop_right  = (uint16_t)cr;
         tmp.crop_top    = (uint16_t)ct;
         tmp.crop_bottom = (uint16_t)cb;
+    }
+    if (top_cut && (uint32_t)tmp.crop_top + C64AVC_OUT_HEIGHT < mb_h * 16u) {
+        uint32_t want_cb = mb_h * 16u - (uint32_t)tmp.crop_top - C64AVC_OUT_HEIGHT;
+        if (want_cb > (uint32_t)tmp.crop_bottom) {
+            tmp.frame_cropping = 1u;
+            tmp.crop_bottom = (uint16_t)want_cb;
+        }
     }
 
     if (bs_read1(&bs)) { /* vui_parameters_present_flag */
@@ -767,7 +781,7 @@ int c64avc_parse_slice_header(c64avc_dec_t *dec, const uint8_t *rbsp, uint32_t r
     sps = &dec->sps[pps->sps_id];
 
     if (first_mb >= (uint32_t)sps->mb_w * (uint32_t)sps->mb_h) {
-#if defined(_TMS320C6X) && !defined(C64AVC_FULL_HEIGHT)
+#if (defined(_TMS320C6X) || defined(C64AVC_TOP_CUT)) && !defined(C64AVC_FULL_HEIGHT)
         if (sps->mb_w == 80u && sps->mb_h == C64AVC_TOP_MB_ROWS)
             return C64AVC_SLICE_BELOW;      /* a slice of the bottom rows not decoded */
 #endif

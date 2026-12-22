@@ -23,8 +23,10 @@ extern "C" {
 #define C64AVC_ERR_CORRUPT      (-8)
 /* c64avc_parse_slice_header only: the slice starts below the decoded rows (skip it) */
 #define C64AVC_SLICE_BELOW      1
-/* DSP build: rows of macroblocks decoded of a 1280-wide picture (AA HD UI = top 480 lines) */
-#define C64AVC_TOP_MB_ROWS      30u
+/* DSP build: visible AA HD UI height (top 480 lines) + 2 extra MB rows (512 lines decoded,
+   cropped to 480) so P-frame motion vectors and deblocking near y=480 have real reference pixels. */
+#define C64AVC_OUT_HEIGHT       480u
+#define C64AVC_TOP_MB_ROWS      32u
 
 /* Frame types (matches XDM IVIDEO_FrameType / avcd) */
 #define C64AVC_PIC_I            0

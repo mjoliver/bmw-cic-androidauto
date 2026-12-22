@@ -12,7 +12,9 @@
 #define CICAA_X509_UTC_OFFSET
 #define MBEDTLS_PLATFORM_C
 #define MBEDTLS_NO_PLATFORM_ENTROPY
+#ifndef __QNXNTO__
 #define MBEDTLS_SELF_TEST
+#endif
 /* __warn_unused_result__ exists since GCC 3.4; our ntosh-gcc 3.3.5 warns on every use. */
 #if defined(__GNUC__) && __GNUC__ * 100 + __GNUC_MINOR__ < 304
 #define MBEDTLS_CHECK_RETURN
@@ -62,13 +64,11 @@
 
 #define MBEDTLS_SSL_TLS_C
 #define MBEDTLS_SSL_CLI_C
-#define MBEDTLS_SSL_SRV_C
 #define MBEDTLS_SSL_PROTO_TLS1_2
 #define MBEDTLS_KEY_EXCHANGE_ECDHE_RSA_ENABLED
 #define MBEDTLS_KEY_EXCHANGE_RSA_ENABLED
 #define MBEDTLS_SSL_EXTENDED_MASTER_SECRET
 #define MBEDTLS_SSL_ENCRYPT_THEN_MAC
-#define MBEDTLS_SSL_KEEP_PEER_CERTIFICATE
 #define MBEDTLS_SSL_MAX_FRAGMENT_LENGTH
 
 #endif
