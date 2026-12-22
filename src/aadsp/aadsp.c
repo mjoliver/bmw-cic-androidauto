@@ -517,6 +517,7 @@ static void media_take(short *out)
 static int g_boost_q12 = 4096;
 static int g_duck_q12 = 4096;
 static unsigned g_voice_hold_ms;
+static unsigned read_num(const char *path, unsigned def, unsigned lo, unsigned hi);
 static int boost_load(void)
 {
     static const int kDbQ12[13] = {
