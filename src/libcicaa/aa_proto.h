@@ -127,6 +127,18 @@ static int pb_string(const unsigned char *b, size_t n, unsigned f, char *out, si
                         if (w && out[w - 1] != ' ') out[w++] = ' ';
                     } else out[w++] = (char)c;
                 }
+                if (i < len && w) {
+                    /* Truncated mid-field: avoid splitting a multi-byte UTF-8 sequence. */
+                    size_t lead = w;
+                    while (lead && ((unsigned char)out[lead - 1] & 0xC0u) == 0x80u) --lead;
+                    if (lead && ((unsigned char)out[lead - 1] & 0x80u)) {
+                        unsigned char b0 = (unsigned char)out[lead - 1];
+                        size_t need = (b0 & 0xE0u) == 0xC0u ? 2u :
+                                      (b0 & 0xF0u) == 0xE0u ? 3u :
+                                      (b0 & 0xF8u) == 0xF0u ? 4u : 0u;
+                        if (!need || (w - (lead - 1u)) < need) w = lead - 1u;
+                    }
+                }
                 while (w && out[w - 1] == ' ') --w;
                 out[w] = 0;
                 *present = 1;
@@ -143,11 +155,14 @@ static int pb_string(const unsigned char *b, size_t n, unsigned f, char *out, si
     return 0;
 }
 
-/* Format MediaPlaybackMetadata (0x8003: field 1 = song, field 2 = artist) + playback state (1=STOPPED) into line. */
+/* Format MediaPlaybackMetadata (0x8003: field 1 = song, field 2 = artist) into line.
+ * Playback state enum values vary across AA builds (1 = PLAYING in some, STOPPED in others),
+ * so state is logged for diagnostics and never used to hide valid metadata. */
 static void aa_media_meta_format(const char *artist, const char *song, int state, char *line, size_t cap)
 {
+    (void)state;
     if (!cap) return;
-    if (state == 1 || ((!song || !song[0]) && (!artist || !artist[0]))) {
+    if ((!song || !song[0]) && (!artist || !artist[0])) {
         line[0] = 0;
         return;
     }

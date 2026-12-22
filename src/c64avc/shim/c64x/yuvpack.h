@@ -35,7 +35,6 @@
 #define YUVPACK_SWAPC  4u            /* layout bit: Cb and Cr exchanged (before the order) */
 #define YUVPACK_SRC_L2 8u            /* layout bit, yuvpack_rows only: y and uv are in L2 SRAM (or already in L1D):
                                         the source lines are not touched first. The same bytes either way. */
-#define YUVPACK_VFILT  16u           /* layout bit: odd row of each even 4-row quad blends _avgu4(c, c + uv_strd) */
 
 /* The stream's colour from the SPS's VUI (shim.c after_sps): its range and whether its matrix is BT.709; what
  * yuvpack_xform takes. Static constants: two streams of the same colour give the same pointer. */

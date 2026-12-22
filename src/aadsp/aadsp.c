@@ -305,6 +305,8 @@ static void mix_mono(short *out, int ch, struct mono_mix *q)
             unsigned po = (q->pos + got) & (ARING_CH - 1);
             uint16_t nx = (uint16_t)d[po] | ((uint16_t)d[(po + 1u) & (ARING_CH - 1)] << 8);
             v[N] = (short)nx;
+        } else if (got == NB) {
+            v[N] = v[N - 1u];                   /* active pack boundary with ring momentarily empty: hold last sample */
         }
     }
     q->pos += got; q->bytes += got;

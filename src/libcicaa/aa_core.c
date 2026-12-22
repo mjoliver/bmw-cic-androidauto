@@ -439,7 +439,7 @@ void cicaa_project(void) { g_proj_req = 1; }
 /* ---- MediaPlaybackStatusService ("Now Playing" metadata, channel 8) ---- */
 static pthread_mutex_t g_media_mu = PTHREAD_MUTEX_INITIALIZER;
 static char g_media_song[64], g_media_artist[48], g_media_line[120];
-static int g_media_state = 0;   /* 1 STOPPED, 2 PLAYING, 3 PAUSED */
+static int g_media_state = 0;   /* raw playback state from 0x8001 (logged only) */
 static void media_meta_reset(void)
 {
     pthread_mutex_lock(&g_media_mu);

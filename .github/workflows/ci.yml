@@ -74,7 +74,7 @@ jobs:
           ASAN_OPTIONS: detect_leaks=0:halt_on_error=1
           UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
         run: |
-          gcc -O2 -DRGBOUT_EARLY=1 \
+          gcc -O2 -Wno-unknown-pragmas -DRGBOUT_EARLY=1 \
             -Isrc/c64avc/shim -Isrc/c64avc/shim/c64x \
             tools/c64avc_host/test_rgbout.c \
             src/c64avc/shim/pcim.c \

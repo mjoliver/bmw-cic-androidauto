@@ -427,7 +427,7 @@ static int conv_setup(conv_t *c, uint32_t fmt, const yuvpack_stream_t *m)
     if (!RGBOUT_FMT_OK(fmt))
         return -1;
     c->x = yuvpack_xform(m->full != 0, m->bt709 != 0, (fmt & RGBOUT_FMT_LIM) != 0u, &fl);
-    c->layout = RGBOUT_FMT_ORDER(fmt) | ((fmt & RGBOUT_FMT_SWAPC) ? YUVPACK_SWAPC : 0u) | YUVPACK_VFILT;
+    c->layout = RGBOUT_FMT_ORDER(fmt) | ((fmt & RGBOUT_FMT_SWAPC) ? YUVPACK_SWAPC : 0u);
     c->ycc = RGBOUT_YCC_VALID | ((fl & YUVPACK_F_OUT_FULL) ? RGBOUT_YCC_OUT_FULL : 0u) |
              ((R.vui_have ? R.vui_mc : 2u) & 0xffu) << RGBOUT_YCC_MC_SHIFT | (m->full ? RGBOUT_YCC_IN_FULL : 0u) |
              ((fl & YUVPACK_F_REMATRIX) ? RGBOUT_YCC_REMATRIX : 0u) | ((fl & YUVPACK_F_COMPRESS) ? RGBOUT_YCC_COMPRESS : 0u);
@@ -873,25 +873,21 @@ static int next_run(const uint32_t *rows, uint32_t strips, uint32_t ht, uint32_t
     return 1;
 }
 
-/* columns x0..x0+wc-1 of rows y..y+n-1 of a picture w x ht into dst (rows of w * RGBOUT_BPP bytes, 8-byte
+/* columns x0..x0+wc-1 of rows y..y+n-1 of a picture w wide into dst (rows of w * RGBOUT_BPP bytes, 8-byte
  * aligned; x0 a multiple of 4, so the columns' bytes are too) */
-static void conv_cols(const avcd_out_t *o, const conv_t *c, uint32_t w, uint32_t ht, uint32_t x0, uint32_t wc,
-                      uint32_t y, uint32_t n, uint8_t *dst)
+static void conv_cols(const avcd_out_t *o, const conv_t *c, uint32_t w, uint32_t x0, uint32_t wc, uint32_t y,
+                      uint32_t n, uint8_t *dst)
 {
     const uint8_t *sy = o->src_y + y * o->src_y_strd + x0, *suv = o->src_uv + (y / 2u) * o->src_uv_strd + x0;
-    uint32_t lay = c->layout;
-    if (n == 2u && ((y & 2u) || y + 2u >= ht))
-        lay &= ~YUVPACK_VFILT;
     if (wc)
         yuvpack_rows(sy, suv, o->src_y_strd, o->src_uv_strd, wc, n, dst + x0 * RGBOUT_BPP, w * RGBOUT_BPP, c->x,
-                     lay);
+                     c->layout);
 }
 
 /* rows y..y+n-1 of the picture into dst (rows of w * RGBOUT_BPP bytes, 8-byte aligned) */
-static void conv_rows(const avcd_out_t *o, const conv_t *c, uint32_t w, uint32_t ht, uint32_t y, uint32_t n,
-                      uint8_t *dst)
+static void conv_rows(const avcd_out_t *o, const conv_t *c, uint32_t w, uint32_t y, uint32_t n, uint8_t *dst)
 {
-    conv_cols(o, c, w, ht, 0, w, y, n, dst);
+    conv_cols(o, c, w, 0, w, y, n, dst);
 }
 
 /* the L2 refresh_qdma needs at rb bytes per row: four strips, the staging frame's two 8 bytes on (L1D banks) */
@@ -956,7 +952,7 @@ static void conv_all(const avcd_out_t *o, const conv_t *c, uint32_t w, uint32_t 
     }
     quad_rows(q0, q1, ht, &y0, &y1);
     if (y1 > y0) {
-        conv_rows(o, c, w, ht, y0, y1 - y0, dst + y0 * rb);
+        conv_rows(o, c, w, y0, y1 - y0, dst + y0 * rb);
         cache_wb_all(dst + y0 * rb, (y1 - y0) * rb);
     }
     mark_strips(sc, y0, y1);
@@ -981,7 +977,7 @@ static void refresh_cpu(const avcd_out_t *o, const conv_t *c, uint32_t w, uint32
         uint32_t si = y / RGBOUT_QDMA_ROWS;
         int df;
         r = y1 - y < RGBOUT_QDMA_ROWS ? y1 - y : RGBOUT_QDMA_ROWS;
-        conv_rows(o, c, w, ht, y, r, scr);
+        conv_rows(o, c, w, y, r, scr);
         df = differ(scr, ref + y * rb, r * rb);
         if (df)
             sc[si >> 5] |= 1u << (si & 31u);
@@ -1110,7 +1106,7 @@ static int refresh_qdma(const avcd_out_t *o, const conv_t *c, uint32_t w, uint32
     for (y = y0, k = 0; y < y1; y += r, k++) {
         uint8_t *b = cb[k & 1u], *ol = ob[k & 1u];
         r = y1 - y < RGBOUT_QDMA_ROWS ? y1 - y : RGBOUT_QDMA_ROWS;
-        conv_cols(o, c, w, ht, 0, wl, y, r, b);     /* cb[k & 1]: its last reader, the write of strip k - 2, landed */
+        conv_cols(o, c, w, 0, wl, y, r, b);         /* cb[k & 1]: its last reader, the write of strip k - 2, landed */
         if (q_wait(io, seq)) {                      /* the read of strip k, and the write of strip k - 1 if any */
             bad = 1;
             break;
@@ -1135,7 +1131,7 @@ static int refresh_qdma(const avcd_out_t *o, const conv_t *c, uint32_t w, uint32
             rn = y1 - yn < RGBOUT_QDMA_ROWS ? y1 - yn : RGBOUT_QDMA_ROWS;
             seq = q_strip(io, ref + yn * rb, ob[(k + 1u) & 1u], rn * rb);
         }
-        conv_cols(o, c, w, ht, wl, w - wl, y, r, b);
+        conv_cols(o, c, w, wl, w - wl, y, r, b);
         si = y / RGBOUT_QDMA_ROWS;
         df = differ(b, ol, r * rb);
         if (df)
@@ -1474,12 +1470,7 @@ static int rows_conv(const rgbout_rows_t *a, uint32_t n, uint32_t *sc)
             suv = a->uv_cur + ((r - a->n_top) / 2u) * a->stride;
         }
         h[0] = h[1] = h[2] = h[3] = 0u;
-        {
-            uint32_t lay = RW.cv.layout | YUVPACK_SRC_L2;
-            if ((y & 2u) || k + 1u >= ns)
-                lay &= ~YUVPACK_VFILT;
-            yuvpack_rows_sum(sy, suv, a->stride, a->stride, w, RGBOUT_QDMA_ROWS, b, rb, RW.cv.x, lay, h);
-        }
+        yuvpack_rows_sum(sy, suv, a->stride, a->stride, w, RGBOUT_QDMA_ROWS, b, rb, RW.cv.x, RW.cv.layout | YUVPACK_SRC_L2, h);
         v = (RW.valid[f][si >> 5] & bit) != 0u;
         lack = f != nw && (R.stale[f][si >> 5] & bit) != 0u;
         /* written for sure (nothing read): the frame holds frame newest's strip and the source is another; or it

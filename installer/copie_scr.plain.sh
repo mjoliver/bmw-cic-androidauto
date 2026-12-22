@@ -537,7 +537,10 @@ for N in keymap vlead_ms video driver gps dra300_ms dra300_packs maxfps daynight
   [ -f "$S" ] && { F=$S; break; }
  done
  if [ -z "$F" ]; then
-  [ -f "$DIR/$N.txt" ] && { rm -f "$DIR/$N.txt"; echo "SETTING_REMOVED $N.txt (not on stick -> built-in default)"; }
+  case "$N" in
+  daynight|boost) [ -f "$DIR/$N.txt" ] && echo "SETTING_KEPT $N.txt (in-car setting preserved)";;
+  *) [ -f "$DIR/$N.txt" ] && { rm -f "$DIR/$N.txt"; echo "SETTING_REMOVED $N.txt (not on stick -> built-in default)"; };;
+  esac
   continue
  fi
  read W < "$F"
@@ -547,13 +550,20 @@ for N in keymap vlead_ms video driver gps dra300_ms dra300_packs maxfps daynight
  if "$V" verify "$DIR/$N.txt" "$F"; then echo "SETTING_SAME $N.txt"
  else apply_one "$F" "$DIR/$N.txt" 644 "" || echo "WARNING SETTING_FAILED $N.txt"; fi
 done
-# Flag switches (.on files): present on the stick root -> installed, missing -> removed.
+# Flag switches (.on / .off files):
+#  - <name>.on on stick -> enabled
+#  - <name>.off on stick -> disabled
+#  - neither on stick -> preserve existing in-car toggle (except diagnostic segt.on, which clears when absent)
 for N in segt nosvs boost rhd carnight wireless limrange fps30 split; do
  typeset -u U=$N
  if [ -f "$USB/$N.on" ] || [ -f "$USB/$N.ON" ] || [ -f "$USB/$U.ON" ]; then
   [ -f "$DIR/$N.on" ] && echo "SWITCH_SAME $N.on" || { : > "$DIR/$N.on" && echo "SWITCH_ON $N.on"; }
- else
+ elif [ -f "$USB/$N.off" ] || [ -f "$USB/$N.OFF" ] || [ -f "$USB/$U.OFF" ]; then
+  [ -f "$DIR/$N.on" ] && { rm -f "$DIR/$N.on"; echo "SWITCH_OFF $N.on (by $N.off)"; }
+ elif [ "$N" = "segt" ]; then
   stick_here && [ -f "$DIR/$N.on" ] && { rm -f "$DIR/$N.on"; echo "SWITCH_OFF $N.on"; }
+ elif [ -f "$DIR/$N.on" ]; then
+  echo "SWITCH_KEPT $N.on (in-car setting preserved; put $N.off on stick to disable)"
  fi
 done
 # Retired AA files only. Run after the DSP and main plugin checks, even on
@@ -599,6 +609,7 @@ settings_check() {
  MFPS=25; [ -f "$DIR/fps30.on" ] && MFPS=30
  [ -f "$DIR/maxfps.txt" ] && read MFPS < "$DIR/maxfps.txt"
  echo "max_fps=$MFPS"
+ if [ -f "$DIR/split.on" ]; then echo "split_screen=on"; else echo "split_screen=off"; fi
  CT=
  for C in /opt/bin/codingtool /mnt/EFS_RO/opt/bin/codingtool; do [ -x "$C" ] && { CT=$C; break; }; done
  RH=unknown

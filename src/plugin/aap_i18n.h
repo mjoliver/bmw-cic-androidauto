@@ -146,11 +146,12 @@ static const char* const kAapTexts[] = {
  AAP_ROW("ON", "ACT.", "AN", "ACT.", "ON", "AAN", "ATIV.", "WŁ."),
  AAP_ROW("OFF", "DES.", "AUS", "DÉS.", "OFF", "UIT", "DES.", "WYŁ."),
  AAP_ROW("30 FPS Lock", "Modo 30 FPS", "30-FPS-Modus", "Mode 30 FPS", "Modalità 30 FPS", "30 FPS-modus", "Modo 30 FPS", "Tryb 30 FPS"),
- AAP_ROW("Split Screen", "Pantalla dividida", "Splitscreen", "Écran partagé", "Schermo diviso", "Splitscreen", "Ecrã dividido", "Podział ekranu"),
+ AAP_ROW("Split Screen (Beta)", "Pantalla dividida (Beta)", "Splitscreen (Beta)", "Écran partagé (Bêta)", "Schermo diviso (Beta)", "Splitscreen (Bèta)", "Ecrã dividido (Beta)", "Podział ekranu (Beta)"),
  AAP_ROW("Voice Mix", "Mezcla de voz", "Sprach-Mix", "Mixage voix", "Mix voce", "Spraakmix", "Mistura voz", "Miks głosu"),
  AAP_ROW("Sharp Text", "Texto nítido", "Scharfer Text", "Texte net", "Testo nitido", "Scherpe tekst", "Texto nítido", "Ostry tekst"),
  AAP_ROW("Wireless Mode", "Modo inalámbrico", "Kabellos-Modus", "Mode sans fil", "Modalità wireless", "Draadloze modus", "Modo sem fios", "Tryb bezprzewodowy"),
  AAP_ROW("Now Playing", "Sonando", "Läuft gerade", "En lecture", "In riproduzione", "Nu speelt", "A reproduzir", "Teraz gra"),
+ AAP_ROW("Reconnect to apply", "Reconecta para aplicar", "Neu verbinden zum Anwenden", "Reconnectez pour appliquer", "Riconnetti per applicare", "Opnieuw verbinden om toe te passen", "Volte a ligar para aplicar", "Połącz ponownie, aby zastosować"),
 };
 
 #undef AAP_ROW
