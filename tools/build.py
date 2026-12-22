@@ -318,7 +318,11 @@ def git_bash():
 def c64avc_blob(b, image):
     """src/c64avc's DSP blob for one DSP image (scripts/dsp_build.sh, TI cgt in C6X_ROOT), in the file format the
     port's dspload reads: "AAPB" header (5 LE words: magic, format 1, load address, length, FNV-1a of the data)."""
-    root = Path(os.environ.get('C6X_ROOT', Path.home() / 'Downloads/c6000_7.4.24'))
+    if 'C6X_ROOT' in os.environ:
+        root = Path(os.environ['C6X_ROOT'])
+    else:
+        root = next((p for p in (Path('C:/c6000_7.4.24'), Path.home() / 'Downloads/c6000_7.4.24')
+                     if (p / 'bin' / exe('cl6x')).exists()), Path('C:/c6000_7.4.24'))
     if not (root / 'bin' / exe('cl6x')).exists():
         raise SystemExit(f'TI C6000 code generation tools not found in {root} (set C6X_ROOT)')
     dsp = ROOT / 'src' / 'c64avc'
