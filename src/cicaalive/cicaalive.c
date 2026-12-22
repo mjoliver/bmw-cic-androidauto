@@ -25,7 +25,6 @@
 #include <sys/stat.h>
 #include "aa_ring.h"
 #include "aap_paths.h"
-#include "aac_sil.h"
 #include "aap_alog.h"
 #include <devctl.h>
 #include <sys/procfs.h>
@@ -128,7 +127,7 @@ static int on_buf(void *ch, unsigned x, void *u)
  * stream) -> ~30 s with tiny AA P-frames. We prefill with H.264 filler NALs
  * (type 12, ignored by decoders) and, once "StartRefClk" is seen, give frames
  * PTS = arrival - clock_start + 150 ms so they show right after arrival. */
-static volatile int g_clk, g_afull;
+static volatile int g_clk;
 static volatile uint64_t g_clk_us;
 static ring_hdr *g_ring;                  /* set in live() */
 
@@ -178,7 +177,6 @@ static void mq_drain(void)
         if (!g_clk && (strstr(txt, "StartRefClk") || strstr(txt, "AVPipeReady"))) {
             g_clk_us = now_us(); g_clk = 1; lg("CLOCK STARTED (DSP pipe ready) -> live PTS");
         }
-        if (!g_afull && strstr(txt, "Audio Pipe ES buffer is Full")) { g_afull = 1; lg("AUDIO PIPE FULL seen"); }
         decode_error_watch(txt);
         if (n > 6 && b[6] == 0xe7 && type == 3) lg("DSP AVP_EVENT_ERROR code=%u", (unsigned)code);
         else if (n > 6 && b[6] == 0xe7 && type == 4) lg("DSP AVP_EVENT_STARTED");

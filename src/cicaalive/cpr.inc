@@ -85,21 +85,25 @@ static uint32_t cpr_avcc_nals(unsigned char *o, uint32_t room, const uint8_t *c,
 static uint32_t cpr_session(unsigned char *sei, uint32_t room, const uint8_t *avcc, uint32_t avcc_n, int keep)
 {
     volatile uint32_t *h;
-    uint32_t b[3], i, p = 4, fmt;
+    uint32_t b[3], i, p = 4, fmt, out_w;
     if (cpr_mailbox()) return 0;
     h = cpr.mbx;
     if (keep && cpr.session) goto sei_only;
     fmt = access(AAP_LIMRANGE_ON, F_OK) == 0 ? 0x0010u : CPR_FMT_UYVY;
+    cm.split = access(AAP_SPLIT_ON, F_OK) == 0;
+    out_w = cm.split ? 800u : CM_W;
     do cpr.session = (uint32_t)now_us() * 0x19660du + 0x3c6ef35fu; while (!cpr.session);
-    /* picture centred in the 1280 px surfaces: the DSP writes at an offset (car 2026-12-15: cutting the L1 window
-       to 800 px showed only part of it) */
-    for (i = 0; i < 3; i++) b[i] = cm.bus[i < cm.nbuf ? i : 0] + ((CM_W - cm.w) / 2u & ~15u) * 2u;
+    /* picture centred in the 1280 px surfaces unless Split Screen (800 px left-aligned at offset 0) */
+    for (i = 0; i < 3; i++) {
+        uint32_t off = cm.split ? 0u : ((CM_W - cm.w) / 2u & ~15u) * 2u;
+        b[i] = cm.bus[i < cm.nbuf ? i : 0] + off;
+    }
     h[3] = 0;                                    /* enable 0 while written */
     for (i = 16; i < 32; i++) h[i] = 0;          /* DSP block */
     cpr.cfg_seq++; if (!cpr.cfg_seq) cpr.cfg_seq = 1;
     cpr.ack = 0; cpr.have_base = 0; cpr.sent = 0;
     h[0] = CPR_HOST_MAGIC; h[1] = CPR_VERSION; h[2] = cpr.cfg_seq;
-    h[4] = fmt; h[5] = CM_W; h[6] = CM_H; h[7] = cm.stride;
+    h[4] = fmt; h[5] = out_w; h[6] = CM_H; h[7] = cm.stride;
     h[8] = b[0]; h[9] = b[1]; h[14] = b[2];
     h[10] = 0; h[11] = cpr.session; h[12] = 0;
     /* segt.on: the DSP's PCI segment-size / host-RAM rate tests (rgb: segt lines, PCIM_SEG_TIMING builds) */
@@ -110,8 +114,9 @@ static uint32_t cpr_session(unsigned char *sei, uint32_t room, const uint8_t *av
     h[0x80 / 4 + 0] = 0x48435043u; h[0x80 / 4 + 1] = 1; h[0x80 / 4 + 2] = cpr.session; h[0x80 / 4 + 4] = 20;
     h[0x80 / 4 + 3] = 1;
     h[3] = 1;
-    lg("CPR host block: version %u cfg_seq %u session %08X fmt 0x%x %ux%u stride %u buf_bus %08x %08x %08x, mailbox bus %08X",
-       CPR_VERSION, (unsigned)cpr.cfg_seq, (unsigned)cpr.session, (unsigned)fmt, CM_W, CM_H, (unsigned)cm.stride,
+    lg("CPR host block: version %u cfg_seq %u session %08X fmt 0x%x %ux%u%s stride %u buf_bus %08x %08x %08x, mailbox bus %08X",
+       CPR_VERSION, (unsigned)cpr.cfg_seq, (unsigned)cpr.session, (unsigned)fmt, (unsigned)out_w, CM_H,
+       cm.split ? " (split)" : "", (unsigned)cm.stride,
        (unsigned)b[0], (unsigned)b[1], (unsigned)b[2], (unsigned)cpr.bus);
 sei_only:
     /* SEI NAL with a 4-byte length (the stream to the DSP is AVC) */

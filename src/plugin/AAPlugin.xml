@@ -3,6 +3,7 @@
   <pluginApp applicationType="Multimedia" applicationWeight="0" text="Android Auto">
     <actions>
       <hmiAction id="3" target="10" />
+      <hmiAction id="4" target="20" />
       <raAction id="181" />
       <raAction id="187" />
       <raAction id="189" />
@@ -10,6 +11,13 @@
       <raAction id="211" />
       <raAction id="204" />
       <raAction id="191" />
+      <raAction id="192" />
+      <raAction id="193" />
+      <raAction id="194" />
+      <raAction id="195" />
+      <raAction id="196" />
+      <raAction id="197" />
+      <raAction id="198" />
     </actions>
     <models>
       <raBoolModel id="246" value="FALSE" />
@@ -18,9 +26,18 @@
       <raDataModel id="186" />
       <raDataModel id="240" />
       <raDataModel id="241" />
+      <raDataModel id="242" />
       <raDataModel id="243" />
       <raDataModel id="244" />
       <raDataModel id="245" />
+      <raDataModel id="249" />
+      <raDataModel id="250" />
+      <raDataModel id="251" />
+      <raDataModel id="252" />
+      <raDataModel id="253" />
+      <raDataModel id="254" />
+      <raDataModel id="255" />
+      <raDataModel id="256" />
       <raDataRequestModel id="230" modelType="vehicle.location" />
       <raDataRequestModel id="231" modelType="mmi.language" />
     </models>
@@ -32,7 +49,20 @@
           <radiobutton id="16" action="189" text="AA Audio" model="246" textModel="243" />
           <radiobutton id="14" action="204" text="Logging" model="247" textModel="244" />
           <radiobutton id="17" action="191" text="Autoconnect" model="248" textModel="245" />
+          <button id="18" action="4" text="Settings" model="242" />
           <label id="13" text="" model="186" />
+        </components>
+      </hmiState>
+      <hmiState id="20" text="Settings">
+        <components>
+          <button id="21" action="192" text="Night Mode" model="249" />
+          <button id="22" action="193" text="Volume Boost" model="250" />
+          <button id="23" action="194" text="30 FPS Lock" model="251" />
+          <button id="24" action="195" text="Split Screen" model="252" />
+          <button id="25" action="196" text="Voice Mix" model="253" />
+          <button id="26" action="197" text="Sharp Text" model="254" />
+          <button id="27" action="198" text="Wireless Mode" model="255" />
+          <button id="28" action="3" text="Back" model="256" />
         </components>
       </hmiState>
       <terminalUI id="210" action="211" text="Auto">

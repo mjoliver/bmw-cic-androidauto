@@ -217,8 +217,8 @@ static int tui_key_scan_appmgr_at(const unsigned char* code, unsigned long len, 
     if (out_get_inst) *out_get_inst = found;
     return TUI_SCAN_OK;
 }
-static int tui_key_scan_appmgr(const unsigned char* code, unsigned long len, unsigned long vaddr,
-                               unsigned long* out_get_inst) {
+static int __attribute__((unused)) tui_key_scan_appmgr(const unsigned char* code, unsigned long len,
+                                                       unsigned long vaddr, unsigned long* out_get_inst) {
     return tui_key_scan_appmgr_at(code, len, vaddr, out_get_inst, 0x18);
 }
 

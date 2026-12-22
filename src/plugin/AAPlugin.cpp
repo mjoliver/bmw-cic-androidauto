@@ -658,9 +658,11 @@ static int menu_find_layer() {
     }
     return -1;
 }
+static int g_split_mode = 0;
 static void menu_hide_for_video() {
+    g_split_mode = file_exists(AAP_SPLIT_ON);
     g_menu_hidden = 1; g_menu_idx = -1; g_menu_hold_on = 0;
-    if (g_iba_mgr) {
+    if (!g_split_mode && g_iba_mgr) {
         int i = menu_find_layer();
         unsigned long* vt = *(unsigned long**)g_iba_mgr;
         if (i >= 0 && vt[lm_slot(14)] == iba_a(0x08af0210UL) && vt[lm_slot(15)] == iba_a(0x08af0278UL)) {
@@ -670,17 +672,14 @@ static void menu_hide_for_video() {
             ((SetAlpha)vt[lm_slot(14)])(g_iba_mgr, (unsigned)i, 0); g_menu_idx = i;
         }
     }
-    /* Step B (L1 route, always on): cicaalive drives Carmine L1 itself. The layer manager must
-       compose nothing of display 0 but L1, else every HMI re-compose (menu animation) rewrites
-       L1DA/L1M with its own buffer and format -> striped flashes (car 2026-12-13). The CarPlay
-       port shows list {29} for this; HmiMain's own lists come back on every menu change, so the
-       list is asserted again every 500 ms (menu_hold). l1cid.txt overrides the cid (28 = old way). */
-    /* Car 2026-12-15: list {29} shown before any picture -> the whole screen black (no HMI, L1 empty). Our list
-       goes up only once the flip thread has put a picture on L1 (menu_hold); until then the HMI stays. */
+    /* Step B (L1 route, always on): cicaalive drives Carmine L1 itself. In full-screen mode, the layer
+       manager composes nothing of display 0 but L1 (list {29}), else every HMI re-compose rewrites L1DA/L1M.
+       In Split-Screen mode (split.on), cid 256 stays visible so BMW's right-hand 480x480 Split Screen renders
+       at x = 800..1279 while L1 shows 800x480 Android Auto at x = 0..799 underneath TerminalUI's viewport. */
     g_l1_listed = 0;
     lmgr_show_fn();
     aal1_take();                     /* L1 ours (from the first DSP picture on) */
-    g_menu_hold_on = 1;              /* menu_hold: our list at the first picture, again after each of HmiMain's */
+    g_menu_hold_on = !g_split_mode;  /* menu_hold: our {29} list in full-screen mode only */
 }
 /* As the CarPlay port: our list is shown again only when HmiMain has shown one of its own since
    (the hook counts them); blindly re-showing blanks L1 each time. */
@@ -1505,7 +1504,16 @@ static void auto_end(int shown) {
     ++g_auto_ended;
 }
 static bool connect_aa(bmw::PluginApp*, int);
+static volatile unsigned long g_quick_hold_ms = 0;
+static volatile int g_quick_hold_fired = 0, g_quick_resume_want = 0;
 static void aux_tick() {
+    if (g_quick_resume_want) {
+        g_quick_resume_want = 0;
+        if (g_app && g_aa_polling && !g_live_disp && !g_cam_view) {
+            alog("quick-hold (1.2 s): resuming parked AA");
+            connect_aa(g_app, 0);
+        }
+    }
     if (g_manual_go) {
         g_manual_go = 0;
         if (g_app && connect_ready()) { alog("manual Connect: CIC ready, starting"); connect_aa(g_app, 0); }
@@ -1645,7 +1653,17 @@ static void* aux_thread(void*) {
         if (!d && shown_once) reclaim_armed = 1;
         if (!g_aa_polling) shown_once = reclaim_armed = 0;
         if (want || !d || !g_aa_polling) g_ptt_at = 0;
-        iba_queue((g_aux_job_connect || g_keys_want_restore || speech_needs_tick() || dsess_dirty() || g_dsess_reclaim) ? TASK_AUX : 0);
+        {
+            unsigned long qh = g_quick_hold_ms;
+            if (qh && !g_quick_hold_fired) {
+                if (!g_aa_polling || d || g_cam_view) g_quick_hold_ms = 0;
+                else if ((unsigned long)mono_ms() - qh >= 1200UL) {
+                    g_quick_hold_fired = 1;
+                    g_quick_resume_want = 1;
+                }
+            }
+        }
+        iba_queue((g_aux_job_connect || g_keys_want_restore || speech_needs_tick() || dsess_dirty() || g_dsess_reclaim || g_quick_resume_want) ? TASK_AUX : 0);
         watch.poll((unsigned)mono_ms());
     }
     watch.close();
@@ -1886,6 +1904,27 @@ static const char* startup_step(const char* aa, bool picture, bool music, bool d
     return "Connecting phone 30%";
 }
 static void aa_poll_body();
+typedef int (*fn_media)(char*, unsigned);
+static fn_media g_aa_media = 0;
+static char g_media_shown[160];
+static void show_media_or_step(bmw::PluginApp* app, const char* step, bool allow_media) {
+    char med[120];
+    if (allow_media && g_aa_media && g_aa_media(med, sizeof med) > 0) {
+        char line[160];
+        unsigned n = put_str(line, 0, tr("Now Playing"));
+        n = put_str(line, n, ": ");
+        n = put_str(line, n, med);
+        line[n] = 0;
+        if (!str_eq(g_media_shown, line) || g_status_key[0]) {
+            copy_str(g_media_shown, line, sizeof g_media_shown);
+            g_status_key = "";
+            ui(app, MODEL_STATUS, line);
+        }
+        return;
+    }
+    g_media_shown[0] = 0;
+    show_step(app, step);
+}
 static void* aa_poll_thread(void*) {
     if (!g_poll_quit) aa_poll_body();
     return 0;
@@ -1915,9 +1954,13 @@ static void aa_poll_body() {
             auto_clear_marks(); picture_ms = 0;
         }
         snap(g_aa_status(), st, sizeof st);
-        if (!picture && (!patch_ok || (live_req && !g_live_disp && !auto_busy_control())))
+        if (!picture && (!patch_ok || (live_req && !g_live_disp && !auto_busy_control()))) {
+            g_media_shown[0] = 0;
             show_step(app, "Unable to show AA");
-        else show_step(app, startup_step(st, picture, live_req && dsess_want(), g_live_disp || (g_dra_mode && media_confirmed())));
+        } else {
+            const char* step = startup_step(st, picture, live_req && dsess_want(), g_live_disp || (g_dra_mode && media_confirmed()));
+            show_media_or_step(app, step, picture && str_eq(step, "AA connected 100%"));
+        }
         int proj = g_aa_proj ? g_aa_proj() : 1;
         if (g_cam_resume && !live_req && !g_live_disp && !g_l1_shown) {
             g_cam_resume = 0; g_live_user = 1; g_focus_left = 0; alog("camera guard: AA display started again");
@@ -1949,6 +1992,7 @@ static void aa_poll_body() {
     }
     if (!g_recover_n) g_recover_hidden = 0;
     auto_end(picture);
+    g_media_shown[0] = 0;
     snap(g_aa_status(), st, sizeof st);
     show_step(app, g_user_off ? "AA disconnected" : g_recover_n ? "Reconnecting phone" :
                    str_eq(st, "No phone") ? "Check the phone cable" :
@@ -2029,6 +2073,7 @@ static bool connect_aa(bmw::PluginApp* app, int automatic) {
         g_aa_mic_conn = (fn_vint)dlsym(h, "cicaa_mic_connection");
         if (g_aa_mic_conn) g_aa_mic_conn(0);
         g_aa_lost = (fn_int)dlsym(h, "cicaa_lost");
+        g_aa_media = (fn_media)dlsym(h, "cicaa_media");
         if (!(g_aa_start && g_aa_busy && g_aa_status && g_aa_result)) { g_aa_start = 0; show_step(app, "Unable to start AA"); return true; }
     }
     if (g_logs) mkdir(AAP_LOGDIR, 0755);
@@ -2042,6 +2087,40 @@ static bool connect_aa(bmw::PluginApp* app, int automatic) {
     status_line(app);                  /* Disconnect shown */
     return true;
 }
+static int daynight_cfg_mode();
+static int boost_cfg_db() {
+    int f = open(AAP_BOOST_TXT, O_RDONLY);
+    if (f >= 0) {
+        char b[16]; int n = read(f, b, sizeof b - 1); close(f);
+        int v = 0, i = 0;
+        while (i < n && (b[i] == ' ' || b[i] == '\t' || b[i] == '\r' || b[i] == '\n')) ++i;
+        while (i < n && b[i] >= '0' && b[i] <= '9') v = v * 10 + (b[i++] - '0');
+        if (v > 0 && v <= 12) return v;
+    }
+    return file_exists(AAP_BOOST_ON) ? 5 : 0;   /* 5 represents +4.5 dB preset */
+}
+static void ui_kv(bmw::PluginApp* app, unsigned model, const char* key, const char* val) {
+    char b[96];
+    unsigned n = put_str(b, 0, tr(key));
+    n = put_str(b, n, ": ");
+    n = put_str(b, n, tr(val));
+    b[n] = 0;
+    ui(app, model, b);
+}
+static void settings_refresh(bmw::PluginApp* app) {
+    int dn = daynight_cfg_mode();
+    const char* dn_val = dn == 2 ? "Car Sensor" : dn == 1 ? "Always Night" : dn == 0 ? "Always Day" : "Auto (Phone)";
+    int bst = boost_cfg_db();
+    const char* bst_val = bst >= 8 ? "+9 dB" : bst > 0 ? "+4.5 dB" : "Off";
+    ui_kv(app, MODEL_SET_NIGHT, "Night Mode", dn_val);
+    ui_kv(app, MODEL_SET_BOOST, "Volume Boost", bst_val);
+    ui_kv(app, MODEL_SET_FPS30, "30 FPS Lock", file_exists(AAP_FPS30_ON) ? "ON" : "OFF");
+    ui_kv(app, MODEL_SET_SPLIT, "Split Screen", file_exists(AAP_SPLIT_ON) ? "ON" : "OFF");
+    ui_kv(app, MODEL_SET_VOICE, "Voice Mix", file_exists(AAP_NOSVS_ON) ? "ON" : "OFF");
+    ui_kv(app, MODEL_SET_SHARP, "Sharp Text", file_exists(AAP_LIMRANGE_ON) ? "ON" : "OFF");
+    ui_kv(app, MODEL_SET_WIRELESS, "Wireless Mode", file_exists(AAP_WIRELESS_ON) ? "ON" : "OFF");
+    ui(app, MODEL_SET_BACK, "Back");
+}
 static void status_line(bmw::PluginApp* app) {
     g_dra_mode = file_exists(AAP_AAUDIO_ON);
     g_nosvs = file_exists(AAP_NOSVS_ON);
@@ -2049,9 +2128,11 @@ static void status_line(bmw::PluginApp* app) {
     g_iba_keep_audio = 0;               /* IBA C4 always released: AA media plays on the music DSP */
     ui(app, MODEL_BTN_FIRST, "Connect");
     ui(app, MODEL_BTN_FIRST + 1, "Disconnect");
+    ui(app, MODEL_BTN_SETTINGS, "Settings");
     ui(app, MODEL_BTN_FIRST + 3, "AA Audio");
     ui(app, MODEL_BTN_FIRST + 4, "Logging");
     ui(app, MODEL_BTN_FIRST + 5, "Autoconnect");
+    settings_refresh(app);
     {   /* Disconnect only while AA is connected. RHMI component property 3 = visible. */
         UiGuard g;
         app->updateModel(MODEL_AUDIO_ON, g_dra_mode != 0);
@@ -2060,7 +2141,8 @@ static void status_line(bmw::PluginApp* app) {
         bmw::Parcel visible(g_aa_polling != 0);
         app->setProperty(BTN_DISCONNECT, 3, visible);
     }
-    ui(app, MODEL_STATUS, g_status_key);
+    if (g_media_shown[0]) ui(app, MODEL_STATUS, g_media_shown);
+    else ui(app, MODEL_STATUS, g_status_key);
 }
 static void language_activate(bmw::PluginApp* app);
 static bool onPageFocus(void* obj, const KeyMap&) {
@@ -2109,6 +2191,69 @@ static void logs_cap() {
         char old[96]; unsigned k = put_str(old, 0, kLogs[i]); k = put_str(old, k, ".old"); old[k] = 0;
         rename(kLogs[i], old);
     }
+}
+static void daynight_force_tick();
+static void toggle_flag_file(const char* path) {
+    if (file_exists(path)) unlink(path);
+    else { int f = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644); if (f >= 0) close(f); }
+}
+static bool onSetNight(void* obj, const bmw::Parcel&) {
+    bmw::PluginApp* app = static_cast<bmw::PluginApp*>(obj);
+    int cur = daynight_cfg_mode();
+    /* Cycle: Car Sensor (2) -> Auto Phone (-1) -> Always Night (1) -> Always Day (0) -> Car Sensor (2) */
+    unlink(AAP_DAYNIGHT_TXT);
+    unlink(AAP_CARNIGHT_ON);
+    if (cur == 2) {
+        /* Auto (Phone): neither file exists */
+    } else if (cur < 0) {
+        put_file(AAP_DAYNIGHT_TXT, "night\n");
+    } else if (cur == 1) {
+        put_file(AAP_DAYNIGHT_TXT, "day\n");
+    } else {
+        int f = open(AAP_CARNIGHT_ON, O_WRONLY | O_CREAT | O_TRUNC, 0644); if (f >= 0) close(f);
+    }
+    daynight_force_tick();
+    status_line(app);
+    return true;
+}
+static bool onSetBoost(void* obj, const bmw::Parcel&) {
+    bmw::PluginApp* app = static_cast<bmw::PluginApp*>(obj);
+    int cur = boost_cfg_db();
+    /* Cycle: Off (0) -> +4.5 dB (boost.on) -> +9 dB (boost.txt "9") -> Off */
+    unlink(AAP_BOOST_TXT);
+    unlink(AAP_BOOST_ON);
+    if (cur == 0) {
+        int f = open(AAP_BOOST_ON, O_WRONLY | O_CREAT | O_TRUNC, 0644); if (f >= 0) close(f);
+    } else if (cur < 8) {
+        put_file(AAP_BOOST_TXT, "9\n");
+    }
+    status_line(app);
+    return true;
+}
+static bool onSetFps30(void* obj, const bmw::Parcel&) {
+    toggle_flag_file(AAP_FPS30_ON);
+    status_line(static_cast<bmw::PluginApp*>(obj));
+    return true;
+}
+static bool onSetSplit(void* obj, const bmw::Parcel& p) {
+    toggle_flag_file(AAP_SPLIT_ON);
+    status_line(static_cast<bmw::PluginApp*>(obj));
+    return onDisconnect(obj, p);        /* renegotiate 800x480 / 1280x480 video margins on next Connect */
+}
+static bool onSetVoice(void* obj, const bmw::Parcel&) {
+    toggle_flag_file(AAP_NOSVS_ON);
+    status_line(static_cast<bmw::PluginApp*>(obj));
+    return true;
+}
+static bool onSetSharp(void* obj, const bmw::Parcel&) {
+    toggle_flag_file(AAP_LIMRANGE_ON);
+    status_line(static_cast<bmw::PluginApp*>(obj));
+    return true;
+}
+static bool onSetWireless(void* obj, const bmw::Parcel&) {
+    toggle_flag_file(AAP_WIRELESS_ON);
+    status_line(static_cast<bmw::PluginApp*>(obj));
+    return true;
 }
 static bool onLogs(void* obj, const bmw::Parcel&) {
     bmw::PluginApp* app = static_cast<bmw::PluginApp*>(obj);
@@ -2360,8 +2505,15 @@ static bool ptt_resolve(const unsigned short* code, unsigned base, unsigned& val
     return found;
 }
 static int ptt_hook(void* self, void* msg) {
-    if (((unsigned char*)msg)[8] != 12 || !g_live_disp || !g_aa_input || !g_aa_busy || !g_aa_busy())
-        return ((MsgHandler)g_ptt_orig)(self, msg);
+    if (((unsigned char*)msg)[8] != 12 || !g_live_disp || !g_aa_input || !g_aa_busy || !g_aa_busy()) {
+        int rc = ((MsgHandler)g_ptt_orig)(self, msg);
+        if (((unsigned char*)msg)[8] == 12 && rc == 1 && g_aa_polling && !g_live_disp && !g_cam_view) {
+            int v = *(const int*)((const char*)self + (g_ptt_orig == 0x088a72bcUL ? 0x1b4 : 124));
+            if (v == 1) { if (!g_quick_hold_ms) { g_quick_hold_ms = (unsigned long)mono_ms(); g_quick_hold_fired = 0; } }
+            else if (v == 0) { g_quick_hold_ms = 0; g_quick_hold_fired = 0; }
+        }
+        return rc;
+    }
     ((PttValid)g_ptt_valid)(self, 0);
     char* value = (char*)self + (g_ptt_orig == 0x088a72bcUL ? 0x1b4 : 124);
     if (!((PttDecode)g_ptt_dec)(msg, value, 3)) return 0;
@@ -2438,12 +2590,18 @@ static int hk_key_hook(void* self, unsigned key, int pressed, int is_long, int* 
                     if (rc == 0) { g_home_held = 1; alog("KEY menu -> AA Home down"); } else alog_val("KEY menu down not taken, rc", rc);
                 }
                 return 1;
+            } else if (g_aa_polling && !g_cam_view) {
+                if (is_long) { g_quick_resume_want = 1; iba_queue(TASK_AUX); }
+                else if (!g_quick_hold_ms) { g_quick_hold_ms = (unsigned long)mono_ms(); g_quick_hold_fired = 0; }
             }
-        } else if (g_home_held || g_menu_swallowed) {
-            int was = g_home_held;
-            g_home_held = 0; g_menu_swallowed = 0;
-            if (was) alog_val("KEY menu -> AA Home up, rc", aa_key(AA_KEY_HOME, 0));
-            return 1;
+        } else {
+            if (!active) { g_quick_hold_ms = 0; g_quick_hold_fired = 0; }
+            if (g_home_held || g_menu_swallowed) {
+                int was = g_home_held;
+                g_home_held = 0; g_menu_swallowed = 0;
+                if (was) alog_val("KEY menu -> AA Home up, rc", aa_key(AA_KEY_HOME, 0));
+                return 1;
+            }
         }
     } else if (k == CIC_KEY_OPTION) {
         /* OPTION: back to the plugin's own page (user 2026-12-16), not the CIC main menu: the picture is only hidden
@@ -2631,6 +2789,54 @@ static void dn_restore() {
         g_dn_slot = 0;
     }
 }
+/* ---- Hold iDrive MENU (~1.2 s) anywhere in BMW UI -> quick-return to parked Android Auto ----
+ * Probes exported iDrive controller MENU button proxy vtables and verifies the exact Franca/MOST
+ * SH-4 status handler shape (op == 12 at +8, valid at +0x64, button state 1/0 at +0x7c) via dn_code_ok.
+ * Stock HmiMain handler always runs first and unchanged; holding MENU (or steering-wheel Voice) >= 1.2 s
+ * while AA runs parked in the background wakes aux_thread -> aux_tick -> connect_aa(g_app, 0). */
+static unsigned long* g_mb_slot = 0;
+static unsigned long g_mb_orig = 0;
+static int menu_btn_hook(void* self, void* msg) {
+    int op = *((const unsigned char*)msg + 8);
+    int rc = ((MsgHandler)g_mb_orig)(self, msg);           /* CIC first, unchanged */
+    if (op == 12 && rc == 1 && g_aa_polling && !g_live_disp && !g_cam_view) {
+        int valid = *(const int*)((const char*)self + 0x64);
+        int raw = *(const int*)((const char*)self + 0x7c);
+        if (valid) {
+            if (raw == 1) { if (!g_quick_hold_ms) { g_quick_hold_ms = (unsigned long)mono_ms(); g_quick_hold_fired = 0; } }
+            else if (raw == 0) { g_quick_hold_ms = 0; g_quick_hold_fired = 0; }
+        }
+    }
+    return rc;
+}
+static void menu_btn_install(void* self) {
+    if (g_mb_slot || !self || iba_b0909()) return;
+    static const char* const kMenuVtables[] = {
+        "_ZTVN22CPxyCEIdriveController15CPushButtonMenuE",
+        "_ZTVN22CPxyCEIdriveController11CMenuButtonE",
+        "_ZTVN16CPxyCEController15CPushButtonMenuE",
+        "_ZTVN21CPxyControlElementsCE15CPushButtonMenuE",
+        "_ZTVN17CPxyCECenterStack15CPushButtonMenuE",
+    };
+    for (unsigned i = 0; i < sizeof kMenuVtables / sizeof kMenuVtables[0]; ++i) {
+        unsigned long* vt = (unsigned long*)dlsym(self, kMenuVtables[i]);
+        if (!vt || ((unsigned long)vt & 3UL)) continue;
+        unsigned long* slot = vt + 8;
+        unsigned long fn = *slot;
+        if (tui_code_ptr(fn) && dn_code_ok((const unsigned short*)fn)) {
+            g_mb_orig = fn; g_mb_slot = slot; *slot = (unsigned long)&menu_btn_hook;
+            alog("keys menu hold hook installed");
+            return;
+        }
+    }
+}
+static void menu_btn_restore() {
+    if (g_mb_slot) {
+        if (*g_mb_slot == (unsigned long)&menu_btn_hook) *g_mb_slot = g_mb_orig;
+        g_mb_slot = 0;
+    }
+    g_quick_hold_ms = 0; g_quick_hold_fired = 0; g_quick_resume_want = 0;
+}
 static int daynight_cfg_mode() {
     int f = open(AAP_DAYNIGHT_TXT, O_RDONLY);
     if (f >= 0) {
@@ -2670,6 +2876,10 @@ static void daynight_tick() {
     g_dn_sent = v;
     g_aa_input(CICAA_IN_NIGHT, v, 0);
 }
+static void daynight_force_tick() {
+    g_dn_sent = -1;
+    daynight_tick();
+}
 static void keys_install() {
     iba_profile_select();                                  /* iba_a() needs the build profile */
     void* self = dlopen(0, 2);
@@ -2687,6 +2897,7 @@ static void keys_install() {
     ptt_install(self);
     roller_install(self);
     tui_key_install(self);
+    menu_btn_install(self);
     dn_install(self);
     g_dn_sent = -1;
 }
@@ -2704,6 +2915,7 @@ static void keys_restore() {
     }
     roller_restore();
     tui_key_restore();
+    menu_btn_restore();
 }
 
 /* bmw::PluginApp::addHandlerWithMap exists from the 2011 framework on (E9x 9283417A, E60,
@@ -2800,6 +3012,7 @@ static void map_handlers_init(bmw::PluginApp* app, const KeyHandler& keys, const
         { KeyHandler vis = {app, &onVisible}; m2(app, AA_SCREEN, AA_EVENT_VISIBLE, vis); }
         m2(app, PAGE_MAIN, 1, page);          /* page opened -> fresh status line */
         m2(app, PAGE_MAIN_FIRST, 1, page);
+        m2(app, PAGE_SETTINGS, 1, page);
         return;
     }
     alog("no addHandlerWithMap (2010 framework): parcel handlers");
@@ -2808,6 +3021,7 @@ static void map_handlers_init(bmw::PluginApp* app, const KeyHandler& keys, const
     add2(app, AA_SCREEN, 1, &onLegacyFocus);
     add2(app, PAGE_MAIN, 1, &onPageParcel);
     add2(app, PAGE_MAIN_FIRST, 1, &onPageParcel);
+    add2(app, PAGE_SETTINGS, 1, &onPageParcel);
 }
 
 /* E90 C13 (B1009) iDrive keys. Its HmiMain has no CTerminalUIApp, so the terminalUI key
@@ -2888,6 +3102,13 @@ static bool hmi_action(unsigned id, void* app, const bmw::Parcel& p) {
     case ACTION_AUDIO: return onSwitchAudio(app, p);
     case ACTION_LOGS: return onLogs(app, p);
     case ACTION_AUTO: return onAuto(app, p);
+    case ACTION_SET_NIGHT: return onSetNight(app, p);
+    case ACTION_SET_BOOST: return onSetBoost(app, p);
+    case ACTION_SET_FPS30: return onSetFps30(app, p);
+    case ACTION_SET_SPLIT: return onSetSplit(app, p);
+    case ACTION_SET_VOICE: return onSetVoice(app, p);
+    case ACTION_SET_SHARP: return onSetSharp(app, p);
+    case ACTION_SET_WIRELESS: return onSetWireless(app, p);
     default: return false;
     }
 }

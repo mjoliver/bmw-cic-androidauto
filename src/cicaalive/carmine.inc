@@ -42,6 +42,7 @@ static struct {
     uint32_t off[4];                 /* VRAM offsets: 3 status (0..2 unused) */
     uint32_t bus[3], stride;         /* the plugin's L1 surfaces (AAP_L1_SHM) */
     uint32_t session, w, h;
+    int split;                       /* split.on: 800x480 left pane (bit 15 in stv[22] width) */
     unsigned char sei[512]; uint32_t sei_n;
     unsigned nbuf;                  /* L1 surfaces (3) */
     pthread_t th;
@@ -248,7 +249,7 @@ static void *cm_thread(void *u)
              * Invalidate the previous tag before changing the buffer. */
             stv[5] = 0;
             stv[6] = (uint32_t)ready;
-            stv[4] = cm.session; stv[22] = (uint32_t)CM_W << 16 | CM_H;   /* picture width: the plugin cuts the L1 window to it, centred (car 2026-12-15: 1280 showed the unwritten right part, noise) */ stv[3] = (uint32_t)b;
+            stv[4] = cm.session; stv[22] = ((cm.split ? (800u | 0x8000u) : (uint32_t)CM_W) << 16) | CM_H;   /* picture width: bit 15 = left-aligned 800 px Split Screen */ stv[3] = (uint32_t)b;
             stv[5] = last_seq + 1u;
             stv[2] = ++last_seq; stv[0] = 0x53524141u;
             if (!have_pic) { have_pic = 1; lg("CARMINE first picture from c64avc (buffer %d)", b); }

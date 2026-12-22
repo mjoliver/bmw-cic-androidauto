@@ -71,5 +71,6 @@
 #define AAP_WIRELESS_ON  AAP_DIR "/wireless.on"     /* exists = always-plugged wireless AA dongle (AAWireless) */
 #define AAP_LIMRANGE_ON  AAP_DIR "/limrange.on"     /* exists = 1:1 limited-range YUV repack (Pixel text-halo fix) */
 #define AAP_FPS30_ON     AAP_DIR "/fps30.on"        /* exists = 30 fps default pacing (else 25 fps) */
+#define AAP_SPLIT_ON     AAP_DIR "/split.on"        /* exists = 800x480 left pane, leaving BMW right Split Screen visible */
 #define AAP_MAXFPS_TXT   AAP_DIR "/maxfps.txt"      /* "0" (uncapped/60) or "5".."60": video ACK pacing */
 #endif

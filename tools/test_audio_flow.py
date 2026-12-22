@@ -4,7 +4,7 @@ import subprocess
 import tempfile
 
 src = Path(__file__).resolve().parents[1] / "src/libcicaa"
-core = (src / "aa_core.c").read_text(encoding="utf-8")
+proto = (src / "aa_proto.h").read_text(encoding="utf-8")
 audio = (src / "aa_audio.h").read_text(encoding="utf-8")
 code = r"""
 #include <stdio.h>
@@ -30,7 +30,7 @@ static int send_msg(aa_t *a,int ch,int flags,int id,const unsigned char *p,size_
     if(id==AV_ACK) { clock_us+=3000; ++acks; }
     return 0;
 }
-""" + core[core.index("typedef struct { unsigned char b[2048]"):core.index("static void pb_bytes")] + audio[:audio.index("/* v17 BT1")] + """
+""" + proto[proto.index("typedef struct { unsigned char b[2048]"):proto.index("static void pb_s32")] + audio[:audio.index("/* v17 BT1")] + """
 static int g_aac;
 """ + audio[audio.index("static int audio_open"):] + r"""
 int main(void) {

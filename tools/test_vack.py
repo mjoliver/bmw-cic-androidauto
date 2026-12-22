@@ -4,10 +4,9 @@ import subprocess
 import tempfile
 
 root = Path(__file__).resolve().parents[1]
-src = (root / "src/libcicaa/aa_core.c").read_text(encoding="utf-8")
-start = src.index("#define VACK_MAX ")
-end = src.index("/* v47: force", start)
-rx = src.index("    {\n        unsigned long long now = mono_us();", end)
+vack = (root / "src/libcicaa/aa_vack.h").read_text(encoding="utf-8")
+start = vack.index("#define VACK_MAX ")
+end = vack.index("#endif", start)
 code = r"""
 #include <assert.h>
 #include <stdio.h>
@@ -21,10 +20,9 @@ static unsigned long long mono_us(void) { return tick; }
 static void log_stub(const char *msg, ...) {}
 #define pb_u(...) ((void)0)
 #define send_msg(...) (++credits, 0)
-""" + src[start:end].replace("/mnt/hbdebug/aap/maxfps.txt", "maxfps.txt") + """
+""" + vack[start:end].replace("/mnt/hbdebug/aap/maxfps.txt", "maxfps.txt").replace("/mnt/hbdebug/aap/fps30.on", "fps30.on") + """
 static int receive(aa_t *a) {
-""" + src[rx:src.index("    /* v47 LIVE1", rx)] + r"""
-    return 0;
+    return vack_on_frame(a);
 }
 int main(void) {
     aa_t aa = { 1, log_stub }, *a = &aa;

@@ -325,14 +325,16 @@ static int l1_ours_locked(void);
 static int regs_put_locked(int why);
 
 /* L1WS: height - 1 in bits 31-16, width in bits 15-0; L1WP: y in bits 31-16, x in bits 15-0 (even). A width of 0 or
- * over L1_W is the full screen. */
+ * over L1_W is the full screen. Bit 15 (0x8000) requests left alignment (x = 0) for Split-Screen mode. */
 #define L1_WS_FULL (((uint32_t)(L1_H - 1) << 16) | (uint32_t)L1_W)
 static void window_calc(unsigned w, uint32_t *wp, uint32_t *ws)
 {
+    int left = (w & 0x8000u) != 0;
+    w &= 0x7fffu;
     if (w == 0 || w > L1_W)
         w = L1_W;
     *ws = ((uint32_t)(L1_H - 1) << 16) | (uint32_t)w;
-    *wp = (uint32_t)((L1_W - w) / 2) & ~1u;
+    *wp = left ? 0u : ((uint32_t)((L1_W - w) / 2) & ~1u);
 }
 
 /* The window as l1c_locked and regs_put_locked write it (before the first l1_set_width: the full screen). */

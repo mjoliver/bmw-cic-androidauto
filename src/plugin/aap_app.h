@@ -56,12 +56,20 @@ typedef char delegate_must_be_two_words[sizeof(Handler) == 8 ? 1 : -1];
  * but have new jobs (185 was Logs, 204 the toolbar Back button of the AA page). */
 enum {
     ACTION_BACK_MAIN = 3,          /* hmiAction -> page 10 */
+    ACTION_OPEN_SETTINGS = 4,      /* hmiAction -> page 20 */
     ACTION_CONNECT = 181, ACTION_LOGS = 204, ACTION_DISCONNECT = 187,
     ACTION_AUDIO = 189, ACTION_AUTO = 191,
+    ACTION_SET_NIGHT = 192, ACTION_SET_BOOST = 193, ACTION_SET_FPS30 = 194,
+    ACTION_SET_SPLIT = 195, ACTION_SET_VOICE = 196, ACTION_SET_SHARP = 197,
+    ACTION_SET_WIRELESS = 198,
     MODEL_STATUS = 186, MODEL_AUDIO_ON = 246, MODEL_LOGS_ON = 247, MODEL_AUTO_ON = 248,
     BTN_DISCONNECT = 15,           /* AAPlugin.xml button id of Disconnect */
     MODEL_BTN_FIRST = 240,
-    PAGE_MAIN = 10, PAGE_MAIN_FIRST = 11,
+    MODEL_BTN_SETTINGS = 242,
+    MODEL_SET_NIGHT = 249, MODEL_SET_BOOST = 250, MODEL_SET_FPS30 = 251,
+    MODEL_SET_SPLIT = 252, MODEL_SET_VOICE = 253, MODEL_SET_SHARP = 254,
+    MODEL_SET_WIRELESS = 255, MODEL_SET_BACK = 256,
+    PAGE_MAIN = 10, PAGE_MAIN_FIRST = 11, PAGE_SETTINGS = 20,
     AA_SCREEN = 210, AA_KEYS = 211,
     EVENT_OPEN_AA = 202, EVENT_MAIN = 206
 };

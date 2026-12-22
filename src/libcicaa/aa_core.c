@@ -31,7 +31,7 @@
 #include "aa_tls_rx.h"
 #include "aa_gcm_fast.h"
 
-enum { CH_CONTROL = 0, CH_INPUT = 1, CH_SENSOR = 2, CH_VIDEO = 3 };
+enum { CH_CONTROL = 0, CH_INPUT = 1, CH_SENSOR = 2, CH_VIDEO = 3, CH_MEDIA_STATUS = 8 };
 enum { F_FIRST = 1, F_LAST = 2, F_COMPLETE = 3, F_CONTROL = 4, F_ENC = 8 };
 enum { M_VER_REQ = 1, M_VER_RESP = 2, M_SSL = 3, M_AUTH = 4, M_SD_REQ = 5, M_SD_RESP = 6,
        M_CH_OPEN_REQ = 7, M_CH_OPEN_RESP = 8, M_PING_REQ = 0x0b, M_PING_RESP = 0x0c,
@@ -42,7 +42,8 @@ enum { AV_MEDIA_TS = 0x0000, AV_MEDIA = 0x0001, AV_SETUP_REQ = 0x8000, AV_START 
        AV_STOP = 0x8002, AV_SETUP_RESP = 0x8003, AV_ACK = 0x8004, AV_VIDEO_FOCUS_REQ = 0x8007,
        AV_VIDEO_FOCUS_IND = 0x8008,
        SENSOR_START_REQ = 0x8001, SENSOR_START_RESP = 0x8002, SENSOR_EVENT = 0x8003,
-       INPUT_BINDING_REQ = 0x8002, INPUT_BINDING_RESP = 0x8003 };
+       INPUT_BINDING_REQ = 0x8002, INPUT_BINDING_RESP = 0x8003,
+       MEDIA_PLAYBACK_STATUS = 0x8001, MEDIA_PLAYBACK_META = 0x8003 };
 
 #define RXCAP 262144
 /* Largest USB frame: 8-byte header + 16-bit payload length. rx is consumed by
@@ -114,51 +115,8 @@ static void hexline(aa_t *a, const char *tag, const unsigned char *p, size_t n)
     a->lg("%s len=%u: %s%s", tag, (unsigned)n, h, n > m ? "..." : "");
 }
 
-/* ---------------- protobuf writer ---------------- */
-typedef struct { unsigned char b[2048]; size_t n; } pb_t;
-static void pb_var(pb_t *p, unsigned long v) { do { unsigned char c = v & 0x7f; v >>= 7; p->b[p->n++] = c | (v ? 0x80 : 0); } while (v); }
-static void pb_u(pb_t *p, int f, unsigned long v) { pb_var(p, (unsigned long)f << 3); pb_var(p, v); }
-static void pb_bytes(pb_t *p, int f, const void *d, size_t n) { pb_var(p, ((unsigned long)f << 3) | 2); pb_var(p, n); memcpy(p->b + p->n, d, n); p->n += n; }
-static void pb_str(pb_t *p, int f, const char *s) { pb_bytes(p, f, s, strlen(s)); }
-static void pb_msg(pb_t *p, int f, const pb_t *m) { pb_bytes(p, f, m->b, m->n); }
-static void pb_u64(pb_t *p, int f, unsigned long long v)
-{
-    pb_var(p, (unsigned long)f << 3);
-    do { unsigned char c = (unsigned char)(v & 0x7fu); v >>= 7; p->b[p->n++] = (unsigned char)(c | (v ? 0x80u : 0u)); } while (v);
-}
-static int pb_var64(const unsigned char *b, size_t n, size_t *o, unsigned long long *v)
-{
-    unsigned i; *v = 0;
-    for (i = 0; i < 10; ++i) {
-        unsigned c;
-        if (*o >= n) return -1;
-        c = b[(*o)++];
-        if (i == 9 && (c & 0xfe)) return -1;
-        *v |= (unsigned long long)(c & 127u) << (7 * i);
-        if (!(c & 128u)) return 0;
-    }
-    return -1;
-}
-static int pb_uint64(const unsigned char *b, size_t n, unsigned f, unsigned long long *v, int *present)
-{
-    size_t o = 0; unsigned long long k, x; *v = 0; *present = 0;
-    while (o < n) {
-        if (pb_var64(b, n, &o, &k) || !(k >> 3) || (k >> 3) > 0x1fffffffULL) return -1;
-        if ((k & 7u) == 0) {
-            if (pb_var64(b, n, &o, &x)) return -1;
-            if ((k >> 3) == f) { *v = x; *present = 1; }
-        } else {
-            if ((k >> 3) == f) return -1;
-            if ((k & 7u) == 2) { if (pb_var64(b, n, &o, &x)) return -1; }
-            else if ((k & 7u) == 1) x = 8;
-            else if ((k & 7u) == 5) x = 4;
-            else return -1;
-            if (x > (unsigned long long)(n - o)) return -1;
-            o += (size_t)x;
-        }
-    }
-    return 0;
-}
+/* ---------------- protobuf wire helpers ---------------- */
+#include "aa_proto.h"
 
 /* ---------------- TLS BIO ---------------- */
 static int bio_send(void *ctx, const unsigned char *b, size_t n)
@@ -478,6 +436,65 @@ int cicaa_input(int kind, int code, int value)
 }
 int cicaa_projection(void) { return g_proj; }
 void cicaa_project(void) { g_proj_req = 1; }
+/* ---- MediaPlaybackStatusService ("Now Playing" metadata, channel 8) ---- */
+static pthread_mutex_t g_media_mu = PTHREAD_MUTEX_INITIALIZER;
+static char g_media_song[64], g_media_artist[48], g_media_line[120];
+static int g_media_state = 0;   /* 1 STOPPED, 2 PLAYING, 3 PAUSED */
+static void media_meta_reset(void)
+{
+    pthread_mutex_lock(&g_media_mu);
+    g_media_song[0] = g_media_artist[0] = g_media_line[0] = 0;
+    g_media_state = 0;
+    pthread_mutex_unlock(&g_media_mu);
+}
+static void media_meta_rebuild_locked(void)
+{
+    aa_media_meta_format(g_media_artist, g_media_song, g_media_state, g_media_line, sizeof g_media_line);
+}
+int cicaa_media(char *out, unsigned cap)
+{
+    unsigned len = 0;
+    if (!out || !cap) return 0;
+    out[0] = 0;
+    pthread_mutex_lock(&g_media_mu);
+    if (g_media_line[0]) {
+        snprintf(out, cap, "%s", g_media_line);
+        len = (unsigned)strlen(out);
+    }
+    pthread_mutex_unlock(&g_media_mu);
+    return (int)len;
+}
+static int media_status_dispatch(aa_t *a, int id, const unsigned char *b, size_t n)
+{
+    if (id == MEDIA_PLAYBACK_STATUS) {
+        unsigned long long st_v = 0; int has = 0;
+        if (!pb_uint64(b, n, 1, &st_v, &has) && has && st_v <= 3ULL) {
+            pthread_mutex_lock(&g_media_mu);
+            g_media_state = (int)st_v;
+            media_meta_rebuild_locked();
+            pthread_mutex_unlock(&g_media_mu);
+            a->lg("AA media status state=%u", (unsigned)st_v);
+        }
+        return 0;
+    }
+    if (id == MEDIA_PLAYBACK_META) {
+        char song[64], artist[48];
+        int has_s = 0, has_a = 0;
+        if (pb_string(b, n, 1, song, sizeof song, &has_s)) has_s = 0;
+        if (pb_string(b, n, 2, artist, sizeof artist, &has_a)) has_a = 0;
+        pthread_mutex_lock(&g_media_mu);
+        if (has_s) snprintf(g_media_song, sizeof g_media_song, "%s", song);
+        else g_media_song[0] = 0;
+        if (has_a) snprintf(g_media_artist, sizeof g_media_artist, "%s", artist);
+        else g_media_artist[0] = 0;
+        if (!g_media_state) g_media_state = 2;
+        media_meta_rebuild_locked();
+        a->lg("AA media metadata: %s", g_media_line[0] ? g_media_line : "(empty)");
+        pthread_mutex_unlock(&g_media_mu);
+        return 0;
+    }
+    return 0;
+}
 /* Microphone / AA voice (aa_mic.h). The plugin calls cicaa_mic_hold(1) when the AA picture
  * is shown and (0) when it is gone, and polls cicaa_speech_want(): 1 = audio connection 0x31
  * (car microphone + speech output) is needed now; it requests/releases 0x31 on the HMI thread. */
@@ -500,17 +517,6 @@ void cicaa_voice_connection(int on)
 #else
     (void)on;
 #endif
-}
-static void pb_s32(pb_t *p, int f, int v)          /* int32 varint, negative = 10 bytes */
-{
-    unsigned long lo = (unsigned long)v; int i;
-    pb_var(p, (unsigned long)f << 3);
-    if (v >= 0) { pb_var(p, lo); return; }
-    for (i = 0; i < 4; ++i) { p->b[p->n++] = (unsigned char)((lo & 0x7f) | 0x80); lo >>= 7; }
-    /* bits 28..31 of v plus sign-extension ones */
-    p->b[p->n++] = (unsigned char)((lo & 0x0f) | 0x70 | 0x80);
-    for (i = 0; i < 4; ++i) p->b[p->n++] = 0xff;
-    p->b[p->n++] = 0x01;
 }
 static unsigned long long mono_us(void)
 {
@@ -604,9 +610,10 @@ static int vack_maxfps(void);
 static int send_sd_response(aa_t *a)
 {
     pb_t sd, ch, sub, cfg, item;
-    unsigned mw, mh, dpi; int vfile, rhd = driver_right(), dn, maxfps = vack_maxfps(), fps60;
+    unsigned mw, mh, dpi; int vfile, rhd = driver_right(), dn, maxfps = vack_maxfps(), fps60, split;
     g_gps_off = gps_off();
     dn = daynight_cfg();
+    split = access(AAP_SPLIT_ON, F_OK) == 0;
     g_night_on = dn >= 0;
     g_daynight = dn == 2 ? g_night_last : dn;
     memset(&sd, 0, sizeof sd);
@@ -626,11 +633,18 @@ static int send_sd_response(aa_t *a)
     vfile = video_cfg(&mw, &mh, &dpi);
 #ifdef AA_HD
     a->hd = access(AAP_HD_ON, F_OK) == 0 && access(AAP_SD_ONLY, F_OK) != 0;
-    if (a->hd) {
+    if (a->hd && split) {
+        mw = 480; mh = 240; dpi = 160; vfile = g_video_topleft = 1;
+        a->lg("AA HD 1280x720/30 Split-Screen UI 800x480 top-left 160dpi");
+    } else if (a->hd) {
         mw = 0; mh = 240; dpi = 180; vfile = g_video_topleft = 1;
         a->lg("AA HD 1280x720/30 UI 1280x480 top 180dpi");
     }
 #endif
+    if (!a->hd && split && !vfile) {
+        mw = 0; mh = 0; dpi = 140; vfile = g_video_topleft = 1;
+        a->lg("AA SD 800x480 Split-Screen UI 800x480 top-left 140dpi");
+    }
     fps60 = !a->hd && (maxfps == 0 || maxfps > 30);
     memset(&ch, 0, sizeof ch); memset(&sub, 0, sizeof sub); memset(&cfg, 0, sizeof cfg);
     /* v19: field 2 frame_rate 2 = 30 fps (1 = 60 fps when maxfps.txt requests >30 or 0 on SD). */
@@ -651,6 +665,9 @@ static int send_sd_response(aa_t *a)
     /* v57b: no touchscreen_config -> AA uses rotary (non-touch) UI. */
     pb_u(&ch, 1, CH_INPUT); pb_msg(&ch, 4, &sub); pb_msg(&sd, 1, &ch);
     audio_discovery(&sd);
+    /* channel 8: MediaPlaybackStatusService (Service field 9, empty message) for Now Playing metadata */
+    memset(&ch, 0, sizeof ch); memset(&sub, 0, sizeof sub);
+    pb_u(&ch, 1, CH_MEDIA_STATUS); pb_msg(&ch, 9, &sub); pb_msg(&sd, 1, &ch);
     pb_str(&sd, 2, "CIC");            /* head_unit_name */
     pb_str(&sd, 3, "BMW CIC");        /* car_model */
     pb_str(&sd, 4, "2010");           /* car_year */
@@ -688,77 +705,7 @@ static void send_sensor_events(aa_t *a)
     a->lg("AA tx sensor event (driving=parked daynight=%s)", !g_night_on ? "auto" : g_daynight ? "night" : "day");
 }
 
-/* One phone credit. Pace only here: the display acknowledges completed pictures immediately. */
-#define VACK_MAX 2
-#define VACK_HOLD_US 60000ULL
-#define VACK_MAXFPS_FILE "/mnt/hbdebug/aap/maxfps.txt"
-#define VACK_FPS30_FILE  "/mnt/hbdebug/aap/fps30.on"
-static unsigned g_vack_pend;
-static unsigned long g_vack_held, g_vack_forced, g_vack_sent, g_vack_busy;
-static unsigned long long g_vack_since, g_vack_due;
-static unsigned g_vack_period;
-
-static int vack_maxfps(void)
-{
-    int fps = 25, v;
-    FILE *f = fopen(VACK_FPS30_FILE, "r");
-    if (f) { fps = 30; fclose(f); }
-    f = fopen(VACK_MAXFPS_FILE, "r");
-    if (f) { if (fscanf(f, "%d", &v) == 1 && (v == 0 || (v >= 5 && v <= 60))) fps = v; fclose(f); }
-    return fps;
-}
-
-static void vack_init(aa_t *a)
-{
-    int fps = vack_maxfps();
-    g_vack_period = fps ? (1000000u + fps / 2) / fps : 0;
-    g_vack_due = g_vack_since = 0;
-    g_vack_pend = g_vack_held = g_vack_forced = g_vack_sent = g_vack_busy = 0;
-    a->lg("VACK maxfps %d period_us=%u backlog=%d direct L1", fps, g_vack_period, VACK_MAX);
-}
-
-static int vack_send(aa_t *a)
-{
-    unsigned long long now = mono_us();
-    pb_t ack; memset(&ack, 0, sizeof ack);
-    pb_u(&ack, 1, (unsigned long)a->vsession); pb_u(&ack, 2, 1);
-    /* Recover at most one idle poll of jitter. After a stall or a forced
-       early credit, start a new phase instead of sending catch-up bursts. */
-    if (!g_vack_due || now < g_vack_due || now - g_vack_due > 5000ULL)
-        g_vack_due = now;
-    g_vack_due += g_vack_period;
-    if (++g_vack_sent % 125 == 0)
-        a->lg("VACK sent=%lu held=%lu busy_at_rx=%lu forced=%lu backlog=%d",
-              g_vack_sent, g_vack_held, g_vack_busy, g_vack_forced, av_native_backlog());
-    return send_msg(a, CH_VIDEO, 0, AV_ACK, ack.b, ack.n) ? -1 : 0;
-}
-/* Wait for USB or the next useful ACK poll. Round up to the transport's
- * millisecond resolution. Once due, a full DSP queue still needs polling,
- * bounded by the 60 ms credit deadline. Never spin on an expired timer. */
-static int vack_wait_ms(void)
-{
-    unsigned long long now, end;
-    if (!g_vack_pend) return 5;
-    now = mono_us();
-    end = g_vack_since + VACK_HOLD_US;
-    if (g_vack_due > now && g_vack_due < end) end = g_vack_due;
-    if (end <= now || (g_vack_due <= now && av_native_backlog() < VACK_MAX)) return 1;
-    if (end - now >= 5000ULL) return 5;
-    return (int)(((unsigned)(end - now) + 999u) / 1000u);
-}
-
-/* Release held ACKs once the DSP has caught up. */
-static void vack_poll(aa_t *a)
-{
-    unsigned long long now;
-    if (!g_vack_pend) return;
-    now = mono_us();
-    if (now - g_vack_since < VACK_HOLD_US) {
-        if (now < g_vack_due || av_native_backlog() >= VACK_MAX) return;
-    } else ++g_vack_forced;
-    if (--g_vack_pend) g_vack_since = now;
-    vack_send(a);
-}
+#include "aa_vack.h"
 
 /* v47: force a fresh IDR by toggling video focus native(2) -> projected(1). */
 static void video_idr_request(aa_t *a, const char *why)
@@ -850,15 +797,7 @@ static int on_video(aa_t *a, int id, const unsigned char *p, size_t n)
        max_unacked 1 the phone sends the next picture only after our ACK, and its encoder
        drops what it cannot send. So the ACK waits while the DSP has VACK_MAX or more
        pictures queued (no queue, no lag), at most VACK_HOLD_US (the phone must not time out). */
-    {
-        unsigned long long now = mono_us();
-        int busy = av_native_backlog() >= VACK_MAX;
-        if (busy) ++g_vack_busy;
-        if (g_vack_pend || busy || now < g_vack_due) {
-            if (!g_vack_pend++) g_vack_since = now;
-            ++g_vack_held;
-        } else if (vack_send(a)) return -1;
-    }
+    if (vack_on_frame(a)) return -1;
     /* v47 LIVE1: reader (cicaalive) attached late -> force a fresh IDR by
        toggling video focus native(2) -> projected(1). */
     if (av_native_want_idr()) video_idr_request(a, "late reader");
@@ -1034,6 +973,7 @@ static int dispatch(aa_t *a, int *stage, char *summary, size_t sn)
     }
     if (ch >= 4 && ch <= 6) return audio_dispatch(a,ch,id,b,n);
     if (ch == 7) return microphone_dispatch(a,id,b,n);
+    if (ch == CH_MEDIA_STATUS) return media_status_dispatch(a, id, b, n);
     if (ch == CH_SENSOR && id == SENSOR_START_REQ) {
         pb_u(&r, 1, 0);
         send_msg(a, CH_SENSOR, 0, SENSOR_START_RESP, r.b, r.n);
@@ -1113,6 +1053,7 @@ int aa_session(aa_transport_t *t, const aa_pki_t *pki, aa_log_fn lg, aa_status_f
     memset(a, 0, sizeof *a);
     g_aa_usb_err = 0;
     audio_reset();
+    media_meta_reset();
     a->t = t; a->lg = lg; a->vfd = -1; a->cfd = -1;
     mbedtls_entropy_init(&ent); mbedtls_ctr_drbg_init(&rng);
     mbedtls_x509_crt_init(&crt); mbedtls_pk_init(&key);
@@ -1267,6 +1208,7 @@ out:
     if (aa_audio[0].active) music_report(a, mono_us());
     mic_session_end();
     audio_close();
+    media_meta_reset();
     av_close();
     if (a->vfd >= 0) close(a->vfd);
     if (a->cfd >= 0) close(a->cfd);
