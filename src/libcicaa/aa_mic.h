@@ -120,7 +120,7 @@ static volatile unsigned g_voice_route_ms;
  * 0x58 granted (cicaa_voice_connection). Writing FABNavi before the CIC built 0x58 is the
  * suspect of a CIC reset at a navigation prompt (2026-12-16, 25 fps load). The PCM waits in
  * the ring meanwhile. g_voice_gate stays 0 with an older plugin that never calls it. */
-static volatile int g_voice_gate, g_voice_conn;
+static volatile int g_voice_gate, g_voice_conn, g_voice_drop, g_play_unavail;
 static volatile unsigned g_voice_conn_ms;
 static int voice_may_write(void) { return !g_voice_gate || g_voice_conn; }
 
@@ -133,14 +133,15 @@ static void *voice_thread(void *arg)
     (void)arg;
     if (g_voice_gate && !g_voice_conn && g_mic_lg) g_mic_lg("voice: waiting for connection 0x58 before FABNavi");
     while (g_play_run && !voice_may_write()) {                          /* FABNavi untouched until 0x58 */
-        if (g_aring && g_speech_want == 1) g_play_rpos = g_aring->wpos[1];   /* drop the listening beep */
+        if (g_aring && (g_speech_want == 1 || g_voice_drop)) g_play_rpos = g_aring->wpos[1];
         usleep(10000);
     }
     rpos = g_play_rpos;
     if (!g_play_run) { g_play_alive = 0; return 0; }
     if (!g_aring || snd_pcm_open(&pcm, 0, VOICE_DEV, SND_PCM_OPEN_PLAYBACK) < 0) {
         if (g_mic_lg) g_mic_lg("voice: playback device %d not available", VOICE_DEV);
-        g_play_alive = 0; return 0;
+        if (g_aring) g_play_rpos = g_aring->wpos[1];
+        g_play_unavail = 1; g_play_run = 0; g_play_alive = 0; return 0;
     }
     snd_pcm_plugin_set_disable(pcm, PLUGIN_DISABLE_MMAP);
     memset(&pp, 0, sizeof pp);
@@ -151,7 +152,8 @@ static void *voice_thread(void *arg)
     pp.buf.block.frag_size = 1024; pp.buf.block.frags_min = 1; pp.buf.block.frags_max = 12;  /* ~0.38 s */
     if (snd_pcm_plugin_params(pcm, &pp) < 0 || snd_pcm_plugin_prepare(pcm, SND_PCM_CHANNEL_PLAYBACK) < 0) {
         if (g_mic_lg) g_mic_lg("voice: playback params refused");
-        snd_pcm_close(pcm); g_play_alive = 0; return 0;
+        if (g_aring) g_play_rpos = g_aring->wpos[1];
+        snd_pcm_close(pcm); g_play_unavail = 1; g_play_run = 0; g_play_alive = 0; return 0;
     }
     memset(&su, 0, sizeof su); su.channel = SND_PCM_CHANNEL_PLAYBACK;
     snd_pcm_plugin_setup(pcm, &su);
@@ -171,6 +173,7 @@ static void *voice_thread(void *arg)
             usleep(10000); continue;
         }
         if (!voice_may_write()) {                                       /* 0x58 not granted (yet / any more) */
+            if (g_voice_drop) { rpos = w; g_play_rpos = rpos; }
             g_play_prefill_ms = mic_ms(); usleep(10000); continue;
         }
         if (mic_ms() - g_voice_route_ms < VOICE_ROUTE_MS && !(g_voice_gate && mic_ms() - g_voice_conn_ms >= 100u)) {   /* settling */
@@ -212,7 +215,7 @@ static void *voice_thread(void *arg)
 static void voice_start(void)
 {
     pthread_t t; int i;
-    if (g_play_run || !g_aring) return;
+    if (g_play_run || g_play_unavail || !g_aring) return;
     for (i = 0; i < 50 && g_play_alive; i++) usleep(10000);
     if (g_play_alive) return;
     g_play_run = 1; g_play_alive = 1;
@@ -229,21 +232,30 @@ static void speech_tick(void)
     if (g_aring) {
         unsigned w1 = g_aring->wpos[1];
         if (w1 != g_last_w1) { g_last_w1 = w1; g_last_voice_ms = now; }
+        /* Discard buffered speech that cannot play (route refused/handled by aadsp, playback
+           unavailable, or ungranted route 3.5 s after the prompt stream ended) so speech_want
+           never stays wedged at 2 for the rest of the session. */
+        if (w1 != g_play_rpos && (g_voice_drop || g_play_unavail ||
+            (!g_aring->active[1] && !voice_may_write() && now - g_last_voice_ms >= 3500u))) {
+            g_play_rpos = w1;
+        }
         voice = g_aring->active[1] || (g_play_run && w1 != g_play_rpos) ||
                 now - g_last_voice_ms < 1000 || now - g_last_play_ms < 600;
     }
     hold = (int)(g_mic_hold_until - now) > 0;
     want = g_mic_on ? 1 : voice ? 2 : hold ? 1 : 0;   /* 1: microphone connection; 2: voice connection (the answer beats the hold) */
     if (want == 2 && g_speech_want != 2) g_voice_route_ms = now;
-    if (want && g_speech_want && !g_play_run) voice_start();   /* voice thread lost: restart */
+    if (want && g_speech_want && !g_play_run && !g_voice_drop) voice_start();   /* voice thread lost: restart */
     if (want && g_speech_want && want != g_speech_want) {
         g_speech_want = want; if (g_mic_lg) g_mic_lg("speech mode -> %s", want == 1 ? "mic" : "voice only");
     }
     if (want && !g_speech_want) {
         if (g_aring && (g_aring->wpos[1] - g_play_rpos > 64000u || (!g_aring->active[1] && now - g_last_voice_ms > 1500)))
             g_play_rpos = g_aring->wpos[1];                              /* only fresh, unplayed speech */
+        g_voice_drop = 0;
         g_speech_want = want; if (g_mic_lg) g_mic_lg("speech mode ON want=%d (mic_on=%d voice=%d hold=%d cap=%d)", want, g_mic_on, voice, hold, g_mic_cap_run); voice_start();
     } else if (!want && g_speech_want) {
+        g_voice_drop = 0;
         g_speech_want = 0; if (g_mic_lg) g_mic_lg("speech mode OFF (mic sent=%lu acks=%lu)", g_mic_sent, g_mic_acks); g_play_run = 0;
     }
 }
@@ -421,7 +433,7 @@ static void *mic_thread(void *arg)
 static void mic_session_end(void)
 {
     g_mic_on = 0; g_mic_hold_until = 0; g_mic_unacked = 0;
-    g_speech_want = 0; g_play_run = 0;
+    g_speech_want = 0; g_play_run = 0; g_voice_drop = 0; g_play_unavail = 0;
 }
 
 /* Plugin: AA picture shown (1) / gone (0). Capture is held for the whole picture time. */

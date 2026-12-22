@@ -33,7 +33,7 @@ fi
 USB=/fs/usb0
 # Some units mount the stick elsewhere (/fs/usb1, /mnt/usb0, /fs/umass*): use the folder this
 # script was started from, else the first mount that holds the AAP payload.
-for C in "${0%/*}" /fs/usb0 /fs/usb1 /fs/usb2 /mnt/usb0 /mnt/usb1 /fs/umass0 /fs/umass1 /mnt/umass0 /mnt/umass1; do
+for C in "${0%/*}" /fs/usb0 /fs/usb1 /fs/usb2 /mnt/usb0 /mnt/usb1 /fs/umass0 /fs/umass1 /mnt/umass0 /mnt/umass1 /fs/umass* /mnt/umass*; do
  [ -d "$C/AAP" ] && { USB=$C; break; }
 done
 PAY="$USB/AAP"
@@ -55,7 +55,12 @@ mkd() {
  mkdir "$1"
  [ -d "$1" ]
 }
-prog() { echo "$*" > /tmp/aap_progress; }
+LAST_STEP="starting"
+RB_STATE=none
+prog() {
+ case "$*" in ERR\ *) ;; *) LAST_STEP="$*";; esac
+ echo "$*" > /tmp/aap_progress
+}
 RW=0
 TX=0
 PREV="$DIR/.install-prev"
@@ -73,11 +78,16 @@ flash_ro() {
 finish() {
  RC=$1
  trap '' HUP INT TERM
- if [ "$TX" = 1 ]; then rollback || echo "ROLLBACK_FAILED retry with USB"; fi
+ if [ "$TX" = 1 ]; then
+  if rollback; then RB_STATE=restored; else RB_STATE=FAILED; echo "ROLLBACK_FAILED retry with USB"; fi
+ fi
  flash_ro || RC=86
  if [ "$RC" != 0 ]; then
   echo "INSTALL_ERROR rc=$RC"
+  echo "INSTALL: STOPPED rc=$RC step=\"$LAST_STEP\" previous_version=$RB_STATE"
   prog "ERR ERROR $RC - SEE AAINSTALL.TXT"; sleep 3
+ else
+  echo "INSTALL: OK"
  fi
  flush
 }
@@ -299,38 +309,41 @@ if [ -f "$CPLD/dspload" ] && cp "$CPLD/dspload" "$CV" && chmod 755 "$CV" && "$V"
  elif "$CV" image 2026684; then            # CIC 0947B (2009)
   SB="$CPLD/h264blob_2026684.bin"; DSPMODEL=2026684; DSPSIZE=2026684
  else
-  echo DSP_PATCH_FAILED_UNKNOWN_DSP_IMAGE; prog "ERR UNKNOWN DSP IMAGE"; flush; exit 83
+  SB=; DSPMODEL=; DSPSIZE=
  fi
- echo "CPR_BLOB_FILE $SB"
- if [ -f "$SB" ] && "$CV" blob "$SB"; then
-  inst "$SB" "$DIR/h264blob.bin" 644 || exit 83
-  "$CV" patch /tmp/aap_dsp.bin; RC=$?
-  # their image keeps the BMW size limits (720 px, 46 MBs): AA is 800 wide -> our word patches
-  [ "$RC" = 0 ] && { "$V" words /tmp/aap_dsp.bin || RC=7; }
-  # Only enable HD for an image explicitly listed by this package.
-  if [ "$RC" = 0 ] && [ -f "$CPLD/hd.on" ]; then
-   HDIMAGES=
-   read HDIMAGES < "$CPLD/hd.on"
-   case " $HDIMAGES " in
-    *" $DSPSIZE "*)
-     "$V" hdwords /tmp/aap_dsp.bin "$DSPMODEL"; HDRC=$?
-     case "$HDRC" in
-      0) HDREADY=1 ;;
-      1) echo "HD_WORDS_FAILED: SD only" ;;
-      *) RC=8 ;;
-     esac ;;
-   esac
-  fi
-  if [ "$RC" = 0 ]; then DSPP=cpr; echo "CPR_DSP_PATCHED"
-  # The user wants the CarPlay port's decoder: no silent fallback to libavc (it hid rc 7 for
-  # two days). Stop with an error on the splash; nothing of the DSP side changes.
-  else echo "CPR_DSP_PATCH_FAILED rc=$RC: STOPPED (no fallback to libavc)"; prog "ERR CPR DSP PATCH FAILED RC $RC"; flush; exit 87; fi
- else echo "CPR_BLOB_BAD: STOPPED (no fallback to libavc)"; prog "ERR CPR BLOB REFUSED"; flush; exit 87; fi
+ if [ -n "$SB" ]; then
+  echo "CPR_BLOB_FILE $SB"
+  if [ -f "$SB" ] && "$CV" blob "$SB"; then
+   inst "$SB" "$DIR/h264blob.bin" 644 || exit 83
+   "$CV" patch /tmp/aap_dsp.bin; RC=$?
+   # their image keeps the BMW size limits (720 px, 46 MBs): AA is 800 wide -> our word patches
+   [ "$RC" = 0 ] && { "$V" words /tmp/aap_dsp.bin || RC=7; }
+   # Only enable HD for an image explicitly listed by this package.
+   if [ "$RC" = 0 ] && [ -f "$CPLD/hd.on" ]; then
+    HDIMAGES=
+    read HDIMAGES < "$CPLD/hd.on"
+    case " $HDIMAGES " in
+     *" $DSPSIZE "*)
+      "$V" hdwords /tmp/aap_dsp.bin "$DSPMODEL"; HDRC=$?
+      case "$HDRC" in
+       0) HDREADY=1 ;;
+       1) echo "HD_WORDS_FAILED: SD only" ;;
+       *) RC=8 ;;
+      esac ;;
+    esac
+   fi
+   if [ "$RC" = 0 ]; then DSPP=cpr; echo "CPR_DSP_PATCHED"
+   # The user wants the CarPlay port's decoder: no silent fallback to libavc (it hid rc 7 for
+   # two days). Stop with an error on the splash; nothing of the DSP side changes.
+   else echo "CPR_DSP_PATCH_FAILED rc=$RC: STOPPED (no fallback to libavc)"; prog "ERR CPR DSP PATCH FAILED RC $RC"; flush; exit 87; fi
+  else echo "CPR_BLOB_BAD: STOPPED (no fallback to libavc)"; prog "ERR CPR BLOB REFUSED"; flush; exit 87; fi
+ fi
 else echo "CPR_DSP_MISSING: no cpldsp/ on the stick: STOPPED"; prog "ERR NO DSP DECODER ON THE STICK"; flush; exit 87; fi
 if [ -z "$DSPP" ]; then
  echo DSP_PATCH_FAILED_UNKNOWN_DSP_IMAGE
  prog "46 COPYING DSP IMAGE TO USB"
  dump /mnt/EFS_RO/DSP/DM642/dvd_dm642.bin dvd_dm642.bin 46 "COPYING DSP IMAGE"
+ prog "ERR UNKNOWN DSP IMAGE"
  flush; exit 83
 fi
 inst /tmp/aap_dsp.bin "$DIR/dvd_dm642_aa.bin" 644 || { flush; exit 83; }
@@ -349,6 +362,7 @@ fi
 # HmiMain is not a file on the CIC (it lives in the second boot image), so the raw flash
 # is copied (read only): tools/hmi_profile.py --extract fs0.img HmiMain
 # hmi_profile.txt (written by the plugin) says which profile matched at its last run.
+HP=
 [ -f "$DIR/hmi_profile.txt" ] && { read HP < "$DIR/hmi_profile.txt"; echo "HMI_PROFILE $HP"; }
 # Slow (minutes): only when the stick asks for it with an AAP/dumpflash file.
 if [ -f "$PAY/dumpflash" ]; then
@@ -401,11 +415,18 @@ done
 AID=; AST=
 [ -f "$AUTO" ] && read AID AST < "$AUTO"
 case "$AID" in ''|*[!0-9]*) AID=; AST=;; esac
+BUILD_CN=
+case "$HP" in
+*B1003-500-0947B*) BUILD_CN=124;;
+*B0909-500-0920E*) BUILD_CN=137;;
+'') [ "$DSPSIZE" = 2026684 ] && BUILD_CN=124;;
+esac
+if [ -z "$CN_SRC" ] && [ -n "$BUILD_CN" ]; then CN=$BUILD_CN; CN_SRC=build; fi
 if [ -z "$CN_SRC" ] && [ -n "$AID" ]; then CN=$AID; CN_SRC=auto; fi
 [ -n "$CN" ] && { set_id "$CN"; echo "CONNECTOR $CN ($CN_SRC)"; }
 # Did this plugin load in this boot? Only asked when the flash already holds this payload, so a
 # missing menu is not a pending install. The plugin writes $LOADED at start (RAM: gone at reboot).
-if [ ! -f "$RESTART" ] && [ "$CN_SRC" != stick ] && "$V" verify "$TARGET/AAPlugin.so" "$PAY/AAPlugin.so" &&
+if [ ! -f "$RESTART" ] && [ "$CN_SRC" != stick ] && [ "$CN_SRC" != build ] && "$V" verify "$TARGET/AAPlugin.so" "$PAY/AAPlugin.so" &&
    "$V" verify "$TARGET/AAPlugin.xml" "$PAY/AAPlugin.xml" && manifest_id "$TARGET/AAPlugin.manifest"; then
  CUR=$MI
  I=0
@@ -508,7 +529,7 @@ rmdir "$PREV" 2>/dev/null
 # A stick pulled out early must take nothing off the car (as the CarPlay port): every file then
 # looks "not on the stick". Removals only while the stick's payload is still there.
 stick_here() { [ -f "$PAY/AAPlugin.so" ] && [ -f "$PAY/AAPlugin.xml" ]; }
-for N in keymap vlead_ms video driver gps dra300_ms maxfps; do
+for N in keymap vlead_ms video driver gps dra300_ms dra300_packs maxfps daynight boost; do
  stick_here || { echo "STICK_GONE: settings left as they are"; break; }
  typeset -u U=$N
  F=
@@ -526,9 +547,10 @@ for N in keymap vlead_ms video driver gps dra300_ms maxfps; do
  if "$V" verify "$DIR/$N.txt" "$F"; then echo "SETTING_SAME $N.txt"
  else apply_one "$F" "$DIR/$N.txt" 644 "" || echo "WARNING SETTING_FAILED $N.txt"; fi
 done
-# Test switches (flag files): segt.on on the stick root -> installed, missing -> removed.
-for N in segt; do
- if [ -f "$USB/$N.on" ] || [ -f "$USB/$N.ON" ]; then
+# Flag switches (.on files): present on the stick root -> installed, missing -> removed.
+for N in segt nosvs boost rhd carnight wireless limrange; do
+ typeset -u U=$N
+ if [ -f "$USB/$N.on" ] || [ -f "$USB/$N.ON" ] || [ -f "$USB/$U.ON" ]; then
   [ -f "$DIR/$N.on" ] && echo "SWITCH_SAME $N.on" || { : > "$DIR/$N.on" && echo "SWITCH_ON $N.on"; }
  else
   stick_here && [ -f "$DIR/$N.on" ] && { rm -f "$DIR/$N.on"; echo "SWITCH_OFF $N.on"; }
@@ -559,6 +581,21 @@ settings_check() {
  echo "certificate=$(have "$DIR/hu.crt")"
  HP=missing; [ -f "$DIR/hmi_profile.txt" ] && read HP < "$DIR/hmi_profile.txt"
  echo "hmi_profile=$HP"
+ DS=left; [ -f "$DIR/rhd.on" ] && DS=right
+ if [ -f "$DIR/driver.txt" ]; then
+  read DRV < "$DIR/driver.txt"
+  case "$DRV" in r*|R*) DS=right;; l*|L*) DS=left;; esac
+ fi
+ echo "driver_side=$DS"
+ if [ -f "$DIR/nosvs.on" ]; then echo "nosvs=on"; else echo "nosvs=off"; fi
+ VB=off; [ -f "$DIR/boost.on" ] && VB="+4.5dB"
+ [ -f "$DIR/boost.txt" ] && { read VBT < "$DIR/boost.txt"; VB="${VBT}dB"; }
+ echo "volume_boost=$VB"
+ DNM=auto; [ -f "$DIR/carnight.on" ] && DNM=car
+ [ -f "$DIR/daynight.txt" ] && read DNM < "$DIR/daynight.txt"
+ echo "daynight_mode=$DNM"
+ if [ -f "$DIR/wireless.on" ]; then echo "wireless_mode=on"; else echo "wireless_mode=off"; fi
+ if [ -f "$DIR/limrange.on" ]; then echo "limrange=on"; else echo "limrange=off"; fi
  CT=
  for C in /opt/bin/codingtool /mnt/EFS_RO/opt/bin/codingtool; do [ -x "$C" ] && { CT=$C; break; }; done
  RH=unknown

@@ -25,21 +25,22 @@ struct AaAuto {
         return ready != 0;
     }
     void reset_watch() { device = watch_errors = 0; }
-    void ended(unsigned now, bool shown, bool automatic, bool lost) {
+    void ended(unsigned now, bool shown, bool automatic, bool lost, bool wireless = false) {
         last_end = now; cooling = 1; device = 0;
         if (shown || !automatic) failures = 0;
         else ++failures;
-        paused = failures >= 2 || (shown && !lost);
+        paused = !wireless && (failures >= 2 || (shown && !lost));
     }
     bool can_watch(unsigned now) const {
         return watch_errors < 3 && (!watch_errors || now - failed_at >= 10000);
     }
-    bool observe(unsigned now, int token, bool recovering) {
+    bool observe(unsigned now, int token, bool recovering, bool wireless = false) {
         if (token < 0) { ++watch_errors; failed_at = now; device = 0; return false; }
         watch_errors = 0;
         if (!token) { device = 0; paused = failures = 0; return false; }
         if (device != token) { device = token; since = now; return false; }
-        if (paused || (cooling && now - last_end < 5000)) return false;
+        unsigned cool_ms = (wireless && !recovering) ? (failures >= 2 ? 25000u : 12000u) : 5000u;
+        if (paused || (cooling && now - last_end < cool_ms)) return false;
         return now - since >= (recovering ? 6000u : 2000u);
     }
 };

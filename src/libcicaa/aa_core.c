@@ -48,7 +48,7 @@ typedef struct {
     aa_log_fn lg;
     mbedtls_ssl_context *ssl;       /* set after TLS: frames then encrypted */
     int enc;
-    unsigned char rx[RXCAP]; size_t rxn;
+    unsigned char rx[RXCAP]; size_t rx_off, rxn;
     unsigned char single[65536], *msg;
     size_t msgn;
     /* Only fragmented streams need storage beyond one read_msg call. */
@@ -106,6 +106,44 @@ static void pb_u(pb_t *p, int f, unsigned long v) { pb_var(p, (unsigned long)f <
 static void pb_bytes(pb_t *p, int f, const void *d, size_t n) { pb_var(p, ((unsigned long)f << 3) | 2); pb_var(p, n); memcpy(p->b + p->n, d, n); p->n += n; }
 static void pb_str(pb_t *p, int f, const char *s) { pb_bytes(p, f, s, strlen(s)); }
 static void pb_msg(pb_t *p, int f, const pb_t *m) { pb_bytes(p, f, m->b, m->n); }
+static void pb_u64(pb_t *p, int f, unsigned long long v)
+{
+    pb_var(p, (unsigned long)f << 3);
+    do { unsigned char c = (unsigned char)(v & 0x7fu); v >>= 7; p->b[p->n++] = (unsigned char)(c | (v ? 0x80u : 0u)); } while (v);
+}
+static int pb_var64(const unsigned char *b, size_t n, size_t *o, unsigned long long *v)
+{
+    unsigned i; *v = 0;
+    for (i = 0; i < 10; ++i) {
+        unsigned c;
+        if (*o >= n) return -1;
+        c = b[(*o)++];
+        if (i == 9 && (c & 0xfe)) return -1;
+        *v |= (unsigned long long)(c & 127u) << (7 * i);
+        if (!(c & 128u)) return 0;
+    }
+    return -1;
+}
+static int pb_uint64(const unsigned char *b, size_t n, unsigned f, unsigned long long *v, int *present)
+{
+    size_t o = 0; unsigned long long k, x; *v = 0; *present = 0;
+    while (o < n) {
+        if (pb_var64(b, n, &o, &k) || !(k >> 3) || (k >> 3) > 0x1fffffffULL) return -1;
+        if ((k & 7u) == 0) {
+            if (pb_var64(b, n, &o, &x)) return -1;
+            if ((k >> 3) == f) { *v = x; *present = 1; }
+        } else {
+            if ((k >> 3) == f) return -1;
+            if ((k & 7u) == 2) { if (pb_var64(b, n, &o, &x)) return -1; }
+            else if ((k & 7u) == 1) x = 8;
+            else if ((k & 7u) == 5) x = 4;
+            else return -1;
+            if (x > (unsigned long long)(n - o)) return -1;
+            o += (size_t)x;
+        }
+    }
+    return 0;
+}
 
 /* ---------------- TLS BIO ---------------- */
 static int bio_send(void *ctx, const unsigned char *b, size_t n)
@@ -177,20 +215,23 @@ static int read_msg(aa_t *a, int timeout_ms)
     unsigned long long deadline = timeout_ms > 0 && timeout_ms <= 5 ?
         mono_us() + 1000ULL * timeout_ms : 0;
     for (;;) {
-        while (a->rxn >= 4) {
-            int ch = a->rx[0], fl = a->rx[1];
-            size_t sz = ((size_t)a->rx[2] << 8) | a->rx[3];
+        if (a->rx_off >= a->rxn) a->rx_off = a->rxn = 0;
+        while (a->rxn - a->rx_off >= 4) {
+            unsigned char *rxp = a->rx + a->rx_off;
+            size_t rx_avail = a->rxn - a->rx_off;
+            int ch = rxp[0], fl = rxp[1];
+            size_t sz = ((size_t)rxp[2] << 8) | rxp[3];
             size_t hdr = ((fl & F_COMPLETE) == F_FIRST) ? 8 : 4;
             int single = (fl & F_COMPLETE) == F_COMPLETE;
             size_t cap = single ? sizeof a->single - 1 : RXCAP;
-            if (a->rxn < hdr + sz) break;
+            if (rx_avail < hdr + sz) break;
             if (fl & F_ENC) {
                 if (!a->ssl) {
                     /* Connect again after Disconnect without re-plugging: the phone may
                        still send encrypted frames of the old session. Drop them instead of
                        failing the new session. */
-                    memmove(a->rx, a->rx + hdr + sz, a->rxn - hdr - sz);
-                    a->rxn -= hdr + sz;
+                    a->rx_off += hdr + sz;
+                    if (a->rx_off == a->rxn) a->rx_off = a->rxn = 0;
                     a->lg("V60 skipped stale encrypted frame before TLS");
                     g_aa_stale_frames++;
                     continue;
@@ -234,9 +275,9 @@ static int read_msg(aa_t *a, int timeout_ms)
                 /* Let the TLS BIO read directly from the assembled USB frame.
                    The handshake and any leftover bytes still use owned storage. */
                 if (!a->tin_w) {
-                    a->tin_view = a->rx + hdr;
+                    a->tin_view = rxp + hdr;
                     a->tin_w = sz;
-                } else tin_push(a, a->rx + hdr, sz);
+                } else tin_push(a, rxp + hdr, sz);
                 for (;;) {
                     int r = mbedtls_ssl_read(a->ssl, a->msg + a->msgn, cap + 1 - a->msgn);
                     if (r > 0) {
@@ -260,11 +301,11 @@ static int read_msg(aa_t *a, int timeout_ms)
                 }
             } else {
                 if (a->msgn + sz > cap) { a->lg("AA rx overflow"); return -2; }
-                memcpy(a->msg + a->msgn, a->rx + hdr, sz);
+                memcpy(a->msg + a->msgn, rxp + hdr, sz);
                 a->msgn += sz;
             }
-            memmove(a->rx, a->rx + hdr + sz, a->rxn - hdr - sz);
-            a->rxn -= hdr + sz;
+            a->rx_off += hdr + sz;
+            if (a->rx_off == a->rxn) a->rx_off = a->rxn = 0;
             a->msg_ch = ch; a->msg_flags = fl;
             if (single) return 1;
             if (fl & F_LAST) {
@@ -289,6 +330,12 @@ static int read_msg(aa_t *a, int timeout_ms)
                 unsigned long long now = mono_us();
                 if (now >= deadline) return 0;
                 slice = ((unsigned)(deadline - now) + 999u) / 1000u;
+            }
+            if (a->rx_off > 0 && sizeof a->rx - a->rxn < 65544u) {
+                size_t rem = a->rxn - a->rx_off;
+                if (rem) memmove(a->rx, a->rx + a->rx_off, rem);
+                a->rx_off = 0;
+                a->rxn = rem;
             }
             r = a->t->recv(a->t->ctx, a->rx + a->rxn, (int)(sizeof a->rx - a->rxn), slice);
             if (r < 0) { a->lg("AA transport recv error %d", r); return -1; }
@@ -323,9 +370,12 @@ static struct { int kind, code, val; unsigned long long queued; } g_inq[32];
 static unsigned g_inw, g_inr;
 static volatile int g_proj = 1;        /* 1 projected (AA on screen), 0 native */
 static volatile int g_proj_req;        /* 1 = plugin asks projection back */
+static volatile int g_night_last = 0;  /* latest 0 day / 1 night from plugin (car RLS or fixed) */
+int g_aa_usb_err = 0;                  /* 1 = active session dropped on USB bulk-IN transport error */
 int cicaa_input(int kind, int code, int value)
 {
     int ok = 0;
+    if (kind == CICAA_IN_NIGHT) g_night_last = code ? 1 : 0;
     pthread_mutex_lock(&g_inmu);
     if (g_inw - g_inr < 32) { unsigned i = g_inw++ % 32; g_inq[i].kind = kind; g_inq[i].code = code; g_inq[i].val = value; g_inq[i].queued = mono_us(); ok = 1; }
     pthread_mutex_unlock(&g_inmu);
@@ -350,8 +400,14 @@ void cicaa_mic_connection(int on)
 }
 void cicaa_voice_connection(int on)
 {
-    g_voice_gate = 1; if (on && !g_voice_conn) g_voice_conn_ms = mic_ms(); g_voice_conn = on != 0;
-    if (g_mic_lg) g_mic_lg("voice: connection 0x58 %s", on ? "granted" : "released");
+#ifndef CICAA_HOST_TEST
+    g_voice_gate = 1;
+    if (on > 0) { g_voice_drop = 0; if (!g_voice_conn) g_voice_conn_ms = mic_ms(); g_voice_conn = 1; }
+    else { g_voice_conn = 0; g_voice_drop = on < 0; }
+    if (g_mic_lg) g_mic_lg("voice: connection 0x58 %s", on > 0 ? "granted" : on < 0 ? "unavailable (discard)" : "released");
+#else
+    (void)on;
+#endif
 }
 static void pb_s32(pb_t *p, int f, int v)          /* int32 varint, negative = 10 bytes */
 {
@@ -419,25 +475,53 @@ static int gps_off(void)
     while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') ++p;
     return (p[0] == 'o' || p[0] == 'O') && (p[1] == 'f' || p[1] == 'F');
 }
-/* driver.txt: "right" for right-hand drive; anything else (or no file) = left. */
+/* driver.txt: "right" for right-hand drive, "left" for left-hand drive;
+ * rhd.on flag file enables right-hand drive without a text file (UK/JDM/AU). */
 static int driver_right(void)
 {
     char b[16]; const char *p = b;
-    if (!read_small(AAP_DRIVER_TXT, b, sizeof b)) return 0;
-    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') ++p;
-    return *p == 'r' || *p == 'R';
+    if (read_small(AAP_DRIVER_TXT, b, sizeof b)) {
+        while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') ++p;
+        if (*p) return *p == 'r' || *p == 'R';
+    }
+    return access(AAP_RHD_ON, F_OK) == 0;
+}
+/* daynight.txt / carnight.on: -1 = AA automatic (default, NIGHT_DATA not announced -> phone sunset),
+ * 0 = Always day, 1 = Always night, 2 = Car automatic (BMW RLS / xenon headlights via CICAA_IN_NIGHT). */
+static int g_night_on = 0;
+static int g_daynight = -1;
+static int daynight_cfg(void)
+{
+    char b[24]; const char *p = b;
+    if (read_small(AAP_DAYNIGHT_TXT, b, sizeof b)) {
+        while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') ++p;
+        if (*p == 'c' || *p == 'C') return 2;
+        if (*p == 'n' || *p == 'N' || *p == '1') return 1;
+        if (*p == 'd' || *p == 'D' || *p == '0') {
+            if ((p[0] == 'd' || p[0] == 'D') && (p[1] == 'a' || p[1] == 'A') && (p[2] == 'r' || p[2] == 'R')) return 1; /* "dark" */
+            if ((p[0] == 'd' || p[0] == 'D') && (p[1] == 'e' || p[1] == 'E')) return -1; /* "default" */
+            return 0;
+        }
+        if (*p == 'l' || *p == 'L') return 0; /* "light" */
+        if (*p == 'a' || *p == 'A') return -1; /* "auto" / "aa" */
+    }
+    if (access(AAP_CARNIGHT_ON, F_OK) == 0) return 2;
+    return -1;
 }
 static int send_sd_response(aa_t *a)
 {
     pb_t sd, ch, sub, cfg, item;
-    unsigned mw, mh, dpi; int vfile, rhd = driver_right();
+    unsigned mw, mh, dpi; int vfile, rhd = driver_right(), dn;
     g_gps_off = gps_off();
+    dn = daynight_cfg();
+    g_night_on = dn >= 0;
+    g_daynight = dn == 2 ? g_night_last : dn;
     memset(&sd, 0, sizeof sd);
-    /* channel 2: sensor DRIVING_STATUS(13). NIGHT_DATA(10) is no longer announced: 1.0
-       always reported "day", which overrides the phone's automatic day/night. Without the
-       sensor the phone follows its own setting (automatic = by sunset). */
+    /* channel 2: sensor DRIVING_STATUS(13). NIGHT_DATA(10) is announced when daynight.txt
+       or carnight.on selects day, night, or car automatic; otherwise the phone uses sunset. */
     memset(&ch, 0, sizeof ch); memset(&sub, 0, sizeof sub);
     memset(&item, 0, sizeof item); pb_u(&item, 1, 13); pb_msg(&sub, 1, &item);
+    if (g_night_on) { memset(&item, 0, sizeof item); pb_u(&item, 1, 10); pb_msg(&sub, 1, &item); }
     /* LOCATION(1): the CIC's own position (dead reckoning with wheel/gyro sensors, so it
        stays good in tunnels, car parks and street canyons) is forwarded from the plugin,
        see input_drain(). The phone uses it for navigation instead of its own GPS. */
@@ -501,8 +585,13 @@ static void send_sensor_events(aa_t *a)
     memset(&ev, 0, sizeof ev); memset(&s, 0, sizeof s);
     pb_u(&s, 1, 0);                    /* driving status UNRESTRICTED (parked) */
     pb_msg(&ev, 13, &s);
+    if (g_night_on) {
+        memset(&s, 0, sizeof s);
+        pb_u(&s, 1, g_daynight ? 1 : 0);
+        pb_msg(&ev, 10, &s);
+    }
     send_msg(a, CH_SENSOR, 0, SENSOR_EVENT, ev.b, ev.n);
-    a->lg("AA tx sensor event (driving=parked)");
+    a->lg("AA tx sensor event (driving=parked daynight=%s)", !g_night_on ? "auto" : g_daynight ? "night" : "day");
 }
 
 /* One phone credit. Pace only here: the display acknowledges completed pictures immediately. */
@@ -686,6 +775,20 @@ static void input_events(aa_t *a)
             a->lg("V58 disconnect: SHUTDOWN_REQUEST sent");
             continue;
         }
+        if (kind == CICAA_IN_NIGHT) {
+            int v = code ? 1 : 0;
+            g_night_last = v;
+            if (!g_night_on || v == g_daynight) continue;
+            g_daynight = v;
+            if (a->vframes) {
+                memset(&ev, 0, sizeof ev); memset(&item, 0, sizeof item);
+                pb_u(&item, 1, g_daynight ? 1 : 0);
+                pb_msg(&ev, 10, &item);
+                send_msg(a, CH_SENSOR, 0, SENSOR_EVENT, ev.b, ev.n);
+                a->lg("AA night mode -> %s", g_daynight ? "night" : "day");
+            }
+            continue;
+        }
         if (kind == CICAA_IN_LOCATION) {
             /* V61: CIC position from the plugin (RHMI data model vehicle.location, text
                "lat,lon" in CIC units: 2^32 = 360 degrees) -> SensorEvent{1 LocationData{
@@ -784,10 +887,13 @@ static int dispatch(aa_t *a, int *stage, char *summary, size_t sn)
             if (*stage < 4) *stage = 4;
             snprintf(summary, sn, "SD answered; waiting for channels");
             return 0;
-        case M_PING_REQ:
-            pb_u(&r, 1, 0);   /* timestamp */
+        case M_PING_REQ: {
+            unsigned long long ts64 = 0; int has_ts = 0;
+            if (pb_uint64(b, n, 1, &ts64, &has_ts)) ts64 = 0;
+            pb_u64(&r, 1, has_ts ? ts64 : 0ULL);   /* echo phone timestamp */
             send_msg(a, CH_CONTROL, 0, M_PING_RESP, r.b, r.n);
             return 0;
+        }
         case M_AUDIO_FOCUS_REQ: {
             unsigned long focus;int present;unsigned state;
             if(audio_uint(b,n,1,&focus,&present) || !present || focus<1 || focus>4) return 1;
@@ -843,9 +949,11 @@ static int dispatch(aa_t *a, int *stage, char *summary, size_t sn)
             return 0;
         }
         if (id == AV_START) {
+            unsigned long vs = 0; int has_vs = 0;
             hexline(a, "AA video start", b, n);
-            /* field 1 = session id */
-            if (n >= 2 && b[0] == 0x08) a->vsession = b[1] & 0x7f;
+            /* field 1 = session id (int32 varint) */
+            if (!audio_uint(b, n, 1, &vs, &has_vs) && has_vs && vs <= 0x7fffffffUL) a->vsession = (int)vs;
+            else a->vsession = 0;
             if (av_open(a->lg, a->hd ? 1280 : 800, a->hd ? 720 : 480)) { snprintf(summary,sn,"V13 adapter not available"); return 1; }
             if (*stage < 6) *stage = 6;
             snprintf(summary, sn, "VIDEO START session %d", a->vsession);
@@ -891,6 +999,7 @@ int aa_session(aa_transport_t *t, const aa_pki_t *pki, aa_log_fn lg, aa_status_f
     char e[100];
 
     memset(a, 0, sizeof *a);
+    g_aa_usb_err = 0;
     audio_reset();
     a->t = t; a->lg = lg; a->vfd = -1; a->cfd = -1;
     mbedtls_entropy_init(&ent); mbedtls_ctr_drbg_init(&rng);
@@ -1009,6 +1118,7 @@ int aa_session(aa_transport_t *t, const aa_pki_t *pki, aa_log_fn lg, aa_status_f
         if (r < 0) {
             lg("AA session read rc=%d", r);
             g_aa_lost = 1;
+            if (r == -1 && stage >= 7) g_aa_usb_err = 1;
             /* V61 (issue 45): a broken record (MAC failure, -4) only ends our read side; the
                write keys are still good. Without a goodbye the phone keeps this session open,
                keeps sending its frames and ignores the next TLS handshake until the cable is

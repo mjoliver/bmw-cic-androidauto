@@ -227,6 +227,35 @@ static volatile int g_opt_page = 0;
 static volatile int g_main_pending = 0;
 static void park_tick(bmw::PluginApp* app);
 static long g_live_disp_ms = 0;
+static int g_has_vis_event = 0, g_vis_shown = 0;
+static int g_page_open_pending = 0, g_page_open_tries = 0;
+static long g_page_open_ms = 0;
+enum { PAGE_OPEN_RETRY_MS = 1000, PAGE_OPEN_MAX_TRIES = 20 };
+static void page_open_disarm() { g_page_open_pending = 0; g_page_open_tries = 0; g_page_open_ms = 0; }
+static void page_open_arm() {
+    if (!g_has_vis_event) return;
+    g_page_open_pending = 1; g_page_open_tries = 0; g_page_open_ms = mono_ms();
+}
+static void page_open_confirm(const char* why) {
+    if (!g_page_open_pending) return;
+    if (g_page_open_tries > 0) alog(why);
+    page_open_disarm();
+}
+static void page_open_tick(bmw::PluginApp* app) {
+    if (!g_page_open_pending) return;
+    if (!app || !g_live_disp || !g_live_user || g_park_want || g_cam_view) { page_open_disarm(); return; }
+    long now = mono_ms();
+    if ((unsigned long)(now - g_page_open_ms) < (unsigned long)PAGE_OPEN_RETRY_MS) return;
+    if (g_page_open_tries >= PAGE_OPEN_MAX_TRIES) {
+        alog("AA page open: gave up waiting for visible");
+        page_open_disarm();
+        return;
+    }
+    ++g_page_open_tries;
+    g_page_open_ms = now;
+    alog_val("AA page open: retry EVENT_OPEN_AA", g_page_open_tries);
+    app->triggerEvent(EVENT_OPEN_AA);
+}
 
 /* ---------------- iDrive -> Android keycodes ---------------- */
 /* TerminalUI (car-verified): field11 low16 = key, high16 = detents; field12 != 0 = down.
@@ -294,6 +323,7 @@ static volatile long g_focus_left_ms = 0;
 static volatile int g_cam_took_aa = 0;
 static void key_dispatch(int focus, const unsigned* values, unsigned valid) {
     if (!focus) {
+        page_open_confirm("AA page open: confirmed by key");
         /* First key on the (empty) AA page after a focus loss: bring the picture back
            instead of sending the key to the phone (fallback for the focus path below). */
         if (g_focus_left && !g_live_user && g_aa_polling) { g_live_user = 1; g_focus_left = 0; alog("key -> resume AA display"); return; }
@@ -329,9 +359,25 @@ static bool onFocus(void*, const KeyMap& map) { key_sample(1, &map); return fals
 enum { AA_EVENT_VISIBLE = 11, AA_PARAM_VISIBLE = 23 };
 static void visible_event(int vis) {
     if (g_logs) alog_val("AA page visible (-1 not known)", vis);
-    if (vis != 1) return;
-    if (g_cam_view || (g_cam_gone_ms && (unsigned long)(mono_ms() - g_cam_gone_ms) < 2000UL)) return;   /* camera guard's */
-    if (g_focus_left && !g_live_disp && g_aa_polling) { g_focus_left = 0; g_live_user = 1; alog("AA page visible -> resume AA display"); }
+    if (vis == 1) {
+        g_vis_shown = 1;
+        page_open_confirm("AA page open: confirmed visible");
+        if (g_cam_view || (g_cam_gone_ms && (unsigned long)(mono_ms() - g_cam_gone_ms) < 2000UL)) return;   /* camera guard's */
+        if (g_focus_left && !g_live_disp && g_aa_polling) { g_focus_left = 0; g_live_user = 1; alog("AA page visible -> resume AA display"); }
+        return;
+    }
+    if (vis == 0) {
+        int was_shown = g_vis_shown;
+        g_vis_shown = 0;
+        if (!was_shown) return;
+        if (g_cam_view || (g_cam_gone_ms && (unsigned long)(mono_ms() - g_cam_gone_ms) < 2000UL)) return;
+        if (g_live_disp && g_live_user && !g_park_want) {
+            g_live_user = 0; g_focus_left = 1; g_park_want = 1; g_focus_left_ms = mono_ms();
+            page_open_disarm();
+            auto_request(0);
+            alog("AA page hidden -> hide AA display");
+        }
+    }
 }
 static bool onVisible(void*, const KeyMap& map) {
     int vis = -1;
@@ -700,7 +746,7 @@ static void cam_arm() {
     unsigned long* mvt = *(unsigned long**)g_iba_mgr;
     unsigned long* dvt = draw ? *(unsigned long**)draw : 0;
     int ok = appvt && (unsigned long)appvt + 8 == b->app_vptr && *(unsigned long*)b->appmgr == b->app_vptr &&
-             mvt && mvt[18] == b->commit && *(const unsigned long*)b->commit == b->commit_sig0 &&
+             mvt && mvt[lm_slot(18)] == b->commit && *(const unsigned long*)b->commit == b->commit_sig0 &&
              *(const unsigned long*)(b->commit + 4) == b->commit_sig1 &&
              dvt && dvt[11] == b->draw_begin && dvt[9] == b->draw_end;
     alog_val("camera guard armed (CarPlay port's checks)", ok);
@@ -862,14 +908,16 @@ static void park_tick(bmw::PluginApp* app) {
         if (!g_l1_shown) return;
         int fd = open(AAP_PARK_FLAG, O_WRONLY | O_CREAT | O_TRUNC, 0666); if (fd >= 0) close(fd);
         menu_restore();
-        g_parked = 1; g_live_disp = 0; alog("fast switch: AA hidden, decoder keeps running");
+        g_parked = 1; g_live_disp = 0; g_vis_shown = 0; page_open_disarm();
+        alog("fast switch: AA hidden, decoder keeps running");
         if (g_opt_page) { g_opt_page = 0; alog("KEY option: plugin page"); app->triggerEvent(EVENT_MAIN); }
     } else {
         unlink(AAP_PARK_FLAG);
         menu_hide_for_video();
-        g_parked = 0; g_live_disp = 1; g_live_disp_ms = mono_ms(); g_opt_page = 0;
+        g_parked = 0; g_live_disp = 1; g_live_disp_ms = mono_ms(); g_opt_page = 0; g_vis_shown = 0;
         alog("fast switch: AA shown again");
         app->triggerEvent(EVENT_OPEN_AA);
+        page_open_arm();
     }
 }
 /* One step of the native flow (HMI thread only). */
@@ -1044,6 +1092,7 @@ static volatile int g_aux_job_connect = 0;
  * stays silent (issue 44). 0x33 = eSRC_TTS -> speakers, same CIC source (FBlock 0xCE) as 0x31,
  * which those cars do answer. aadsp writes the Second's path at plugin start. Untested in a car. */
 #define SPEECH_CONN_VOICE_ASN 0x33
+static int g_nosvs;
 static int voice_conn() {
     static int c = 0;
     if (c) return c;
@@ -1090,8 +1139,8 @@ static volatile unsigned long g_ptt_at;
 static int speech_target() {
     if (!speech_scope() || !g_aa_speech_want) return 0;
     int want = g_aa_speech_want();
-    // ASN refuses TTS 0x33. The AA Audio writer consumes ch5 directly.
-    if (want == 2 && g_dra_mode && voice_conn() == SPEECH_CONN_VOICE_ASN) return 0;
+    // ASN refuses TTS 0x33; nosvs.on forces ch5 voice mixing over dra300 on retrofits without SVS.
+    if (want == 2 && g_dra_mode && (voice_conn() == SPEECH_CONN_VOICE_ASN || g_nosvs)) return 0;
     unsigned long at = g_ptt_at;
     if (!want && at && g_live_disp && (unsigned long)mono_ms() - at < SPEECH_PTT_MS)
         return SPEECH_CONN_MIC;
@@ -1121,9 +1170,13 @@ static void speech_released(int ok) {
     if (!speech_target()) dsess_rebuild("dsp audio: after speech");   /* the voice connection may have suspended ours */
 }
 static void speech_refused(long now) {
+    int refused = g_sp.conn;
     g_sp.st = SP_IDLE; ++g_sp.tries; g_sp.retry_at = now + SPEECH_RETRY_MS;
-    alog_val("speech: refused conn", g_sp.conn); alog_val("speech: attempt", g_sp.tries);
-    if (g_sp.tries >= SPEECH_TRIES) alog_val("speech: given up for this episode, conn", g_sp.conn);
+    alog_val("speech: refused conn", refused); alog_val("speech: attempt", g_sp.tries);
+    if (g_sp.tries >= SPEECH_TRIES) {
+        alog_val("speech: given up for this episode, conn", refused);
+        if (refused == voice_conn() && g_aa_voice_conn) g_aa_voice_conn(-1);
+    }
     g_sp.conn = 0; g_speech_have = 0;
 }
 /* From the audio connection listeners: 1 if the answer was ours. */
@@ -1150,7 +1203,12 @@ static int speech_issue(int st, int conn) {
 static void speech_apply() {
     long now = mono_ms();
     int target = speech_target();
-    if (target != g_sp.want_conn) { g_sp.want_conn = target; g_sp.tries = 0; g_sp.retry_at = 0; }
+    if (g_aa_speech_want && g_aa_speech_want() == 2 && !target && g_aa_voice_conn)
+        g_aa_voice_conn(-1);  /* voice bypassed (e.g. Asian mix-voice or out of scope): do not hold FABNavi ring */
+    if (target != g_sp.want_conn) {
+        if (target == voice_conn() && g_sp.st != SP_ON && g_aa_voice_conn) g_aa_voice_conn(0);
+        g_sp.want_conn = target; g_sp.tries = 0; g_sp.retry_at = 0;
+    }
     if (speech_in_flight()) {
         if (now - g_sp.since <= SPEECH_ACK_MS) return;
         if (g_sp.st == SP_REQ) {
@@ -1331,7 +1389,13 @@ static void dspaux_start(const char* mode) {
     alog(mode[0] == 'd' ? "dsp audio: aux dec2" : "dsp audio: aux aux1"); alog_val("dsp audio: aux pid", g_dspaux_pid);
 }
 static volatile int g_dsess_reclaim = 0;   /* aux_thread: AA picture back -> take the speakers again */
+static volatile int g_keys_want_restore = 0;
+static void keys_restore();
 static void dsess_apply() {
+    if (g_keys_want_restore) {
+        g_keys_want_restore = 0;
+        if (!g_aa_polling) { keys_restore(); alog("keys restored at session end"); }
+    }
     media_verify();
     if (g_renew_seen) {
         unsigned state = 1;
@@ -1373,9 +1437,10 @@ static void dsess_apply() {
             if (!file_exists(AAP_AADSP)) return;
             mkdir(AAP_LOGDIR, 0755);
             unlink(DRA_SIGNAL_FLAG);
+            g_nosvs = file_exists(AAP_NOSVS_ON);
             g_dsess_pid = spawnl(P_NOWAIT, AAP_AADSP, AAP_AADSP, "ring", g_dsess_path == 1 ? "3" : "1",
                                  g_logs ? AAP_LOGDIR "/aadsp.log" : "",
-                                 voice_conn() == SPEECH_CONN_VOICE_ASN ? "mix-voice" : "", (char*)0);
+                                 (voice_conn() == SPEECH_CONN_VOICE_ASN || g_nosvs) ? "mix-voice" : "", (char*)0);
             if (g_dsess_pid < 0) g_dsess_pid = 0;
             g_dsess_ms = mono_ms(); alog_val("dsp audio: writer pid", g_dsess_pid);
             return;
@@ -1421,6 +1486,7 @@ static volatile int g_aux_stop = 0;
 typedef int (*WatchFn)(int);
 static WatchFn g_watch;
 static fn_int g_idle_ms;
+static int g_wireless_mode;
 static volatile int g_auto_session, g_auto_shown, g_auto_ended, g_auto_reset;
 static volatile unsigned g_recover_since, g_job_since;
 /* Boot gate also for a manual Connect: a CIC still loading starves audio and video. */
@@ -1507,7 +1573,7 @@ struct AutoWatch {
         }
         if (ended != g_auto_ended) {
             ended = g_auto_ended;
-            state.ended(now, g_auto_shown, g_auto_session, g_recover_n != 0);
+            state.ended(now, g_auto_shown, g_auto_session, g_recover_n != 0, g_wireless_mode != 0);
             if (state.paused) alog("autoconnect: waiting for unplug or manual Connect");
         }
         if (g_aa_polling || g_user_off || g_aux_stop) {
@@ -1541,7 +1607,7 @@ struct AutoWatch {
         if (token == -2) { watching = 1; return; }
         if (token < 0) alog("autoconnect: USB watch failed");
         else watching = 1;
-        if (!state.observe(now, token, g_recover_n != 0)) { g_aux_job_connect = 0; return; }
+        if (!state.observe(now, token, g_recover_n != 0, g_wireless_mode != 0)) { g_aux_job_connect = 0; return; }
         if (g_aux_job_connect && now - g_job_since >= 20000u) {
             g_aux_job_connect = 0; state.paused = 1; alog("autoconnect: HMI timeout"); return;
         }
@@ -1579,7 +1645,7 @@ static void* aux_thread(void*) {
         if (!d && shown_once) reclaim_armed = 1;
         if (!g_aa_polling) shown_once = reclaim_armed = 0;
         if (want || !d || !g_aa_polling) g_ptt_at = 0;
-        iba_queue((g_aux_job_connect || speech_needs_tick() || dsess_dirty() || g_dsess_reclaim) ? TASK_AUX : 0);
+        iba_queue((g_aux_job_connect || g_keys_want_restore || speech_needs_tick() || dsess_dirty() || g_dsess_reclaim) ? TASK_AUX : 0);
         watch.poll((unsigned)mono_ms());
     }
     watch.close();
@@ -1631,9 +1697,14 @@ struct NativeBackend {
     const char* last_message() { return g_iba_msg[0] ? g_iba_msg : "Could not complete the operation."; }
     void message(const char* s) {
         /* AA video on screen -> open our TerminalUI page (iDrive keys come to us). */
-        if (str_eq(s, "Player started.")) { g_live_disp = 1; g_live_disp_ms = mono_ms(); alog("display ON"); app->triggerEvent(EVENT_OPEN_AA); }
+        if (str_eq(s, "Player started.")) {
+            g_live_disp = 1; g_live_disp_ms = mono_ms(); g_vis_shown = 0;
+            alog("display ON");
+            app->triggerEvent(EVENT_OPEN_AA);
+            page_open_arm();
+        }
         else if (g_live_disp && (str_eq(s, "Stopped.") || str_eq(s, "Error; resources released.") || str_eq(s, "Stopping and releasing resources..."))) {
-            g_live_disp = 0; alog("display OFF");
+            g_live_disp = 0; g_vis_shown = 0; page_open_disarm(); alog("display OFF");
             if (g_live_user || g_opt_page) g_main_pending = 1;
             g_opt_page = 0;
         }
@@ -1664,10 +1735,11 @@ static void auto_tick(bmw::PluginApp* app) {
     aal1_tick();
     menu_hold(mono_ms());
     park_tick(app);
+    page_open_tick(app);
     pthread_mutex_lock(g_auto_mtx);
-    /* Also keep ticking while the camera view is on (cam_tick() watches it) and while a
-       park / unpark is pending. MENU parks in the focus handler itself (key_dispatch). */
-    g_auto_need_tick = !g_auto_abort && (g_auto_player.active() || g_cam_view || g_main_pending || g_park_want != g_parked || g_park_drop);
+    /* Also keep ticking while the camera view is on (cam_tick() watches it), while a
+       park / unpark is pending, or while cold-start EVENT_OPEN_AA focus retry is active. */
+    g_auto_need_tick = !g_auto_abort && (g_auto_player.active() || g_cam_view || g_main_pending || g_park_want != g_parked || g_park_drop || g_page_open_pending);
     pthread_mutex_unlock(g_auto_mtx);
 }
 static void* auto_worker(void*) {
@@ -1818,6 +1890,7 @@ static void* aa_poll_thread(void*) {
     if (!g_poll_quit) aa_poll_body();
     return 0;
 }
+static void daynight_tick();
 static void aa_poll_body() {
     bmw::PluginApp* app = g_app;
     char st[96];
@@ -1834,6 +1907,7 @@ static void aa_poll_body() {
         for (int i = 0; i < 20 && !g_poll_quit; ++i) nanosleep(&delay, 0);
         if (g_poll_quit) break;
         if (!g_aa_busy()) break;
+        daynight_tick();
         if (!picture && g_l1_shown && aal1_flips() != initial_flips) {
             picture = true; picture_ms = (unsigned)mono_ms();
         }
@@ -1880,10 +1954,21 @@ static void aa_poll_body() {
                    str_eq(st, "No phone") ? "Check the phone cable" :
                    str_eq(st, "Session ended") ? "AA disconnected" : "Unable to start AA");
     g_aa_polling = 0;
+    if (!g_recover_n) { g_keys_want_restore = 1; iba_queue(TASK_AUX); }
     status_line(app);                  /* Disconnect hidden again */
 }
 static void location_activate(bmw::PluginApp* app);
 static void keys_install();
+static int cpl_active() {
+    int fd = shm_open("/cpl_live", O_RDONLY, 0);
+    if (fd < 0) return 0;
+    unsigned hdr[5] = {0, 0, 0, 0, 0};
+    int n = read(fd, hdr, sizeof hdr);
+    close(fd);
+    if (n < (int)sizeof hdr || hdr[0] != 0x4c495631u) return 0;
+    int pid = (int)hdr[4];
+    return pid > 0 && kill(pid, 0) == 0;
+}
 static bool onConnect(void* obj, const bmw::Parcel&) {
     g_aux_job_connect = 0; g_user_off = 0; g_recover_n = g_recover_hidden = 0;
     ++g_auto_reset; auto_clear_marks();
@@ -1899,15 +1984,25 @@ static bool onConnect(void* obj, const bmw::Parcel&) {
 static bool connect_aa(bmw::PluginApp* app, int automatic) {
     language_activate(app);
     status_line(app);
+    if (!g_aa_polling && cpl_active()) {
+        alog("CarPlay active (/cpl_live), Connect skipped");
+        if (!automatic) show_step(app, "Disconnect CarPlay first");
+        return true;
+    }
     location_activate(app);
+    g_keys_want_restore = 0;
     keys_install();
     if (g_aa_polling) {             /* AA running in background -> bring it back */
-        g_live_user = 1;
+        g_live_user = 1; g_focus_left = 0; g_opt_page = 0;
         if (g_aa_proj && !g_aa_proj() && g_aa_project) g_aa_project();
-        /* Start the display right here as well: if the poll thread's earlier request was
-           dropped (worker still closing after a quick OPTION -> Connect), pressing Connect
-           again now always brings AA back. auto_request() ignores it while busy. */
-        if (!g_live_disp && live_video_ready()) auto_request(1);
+        if (g_parked || g_park_want) {
+            g_park_want = 0;
+            auto_request(0);
+        } else if (g_live_disp) {
+            if (!g_cam_view) { g_vis_shown = 0; app->triggerEvent(EVENT_OPEN_AA); page_open_arm(); auto_request(0); }
+        } else if (live_video_ready()) {
+            auto_request(1);
+        }
         return true;
     }
     if (auto_busy_control() || g_l1_shown) {
@@ -1938,6 +2033,7 @@ static bool connect_aa(bmw::PluginApp* app, int automatic) {
     }
     if (g_logs) mkdir(AAP_LOGDIR, 0755);
     g_auto_session = automatic;
+    daynight_tick();
     int rc = g_aa_start();
     if (rc != 0) { show_step(app, "Unable to start AA"); return true; }
     g_aa_polling = 1; g_poll_quit = 0;
@@ -1948,6 +2044,8 @@ static bool connect_aa(bmw::PluginApp* app, int automatic) {
 }
 static void status_line(bmw::PluginApp* app) {
     g_dra_mode = file_exists(AAP_AAUDIO_ON);
+    g_nosvs = file_exists(AAP_NOSVS_ON);
+    g_wireless_mode = file_exists(AAP_WIRELESS_ON);
     g_iba_keep_audio = 0;               /* IBA C4 always released: AA media plays on the music DSP */
     ui(app, MODEL_BTN_FIRST, "Connect");
     ui(app, MODEL_BTN_FIRST + 1, "Disconnect");
@@ -2159,14 +2257,15 @@ static const unsigned long kKeyGetterSig[3] = {0x2f962f86UL, 0x2fe62fc6UL, 0xc70
 struct KeyHook {
     const char* vtable; unsigned long orig, getter; MsgHandler hook;
     unsigned long* slot; const char* tag;
+    unsigned long run_orig, run_getter;
 };
 static int key_hook_mfl(void*, void*);
 static int key_hook_panel(void*, void*);
 static KeyHook g_kh[2] = {
-    {"_ZTVN22CPxyControlElementsMFL14CSearchSwitch1E", 0x08ba0bb0UL, 0x08ba0b60UL, &key_hook_mfl, 0, "KEY mfl"},
-    {"_ZTVN17CPxyCECenterStack15CPushButtonSkipE", 0x08b935dcUL, 0x08b9358cUL, &key_hook_panel, 0, "KEY panel"},
+    {"_ZTVN22CPxyControlElementsMFL14CSearchSwitch1E", 0x08ba0bb0UL, 0x08ba0b60UL, &key_hook_mfl, 0, "KEY mfl", 0, 0},
+    {"_ZTVN17CPxyCECenterStack15CPushButtonSkipE", 0x08b935dcUL, 0x08b9358cUL, &key_hook_panel, 0, "KEY panel", 0, 0},
 };
-static int g_keys_tried = 0, g_key_held = 0;
+static int g_key_held = 0;
 static void key_forward(int v) {
     if (!g_dra_mode || !g_aa_input || !g_aa_busy || !g_aa_busy()) return;
     int code = v == 1 ? 87 : v == 2 ? 88 : 0;             /* KEYCODE_MEDIA_NEXT / _PREVIOUS */
@@ -2180,9 +2279,9 @@ static void key_forward(int v) {
     g_key_held = code;
 }
 static int key_hook(int which, void* self, void* msg) {
-    int rc = ((MsgHandler)g_kh[which].orig)(self, msg);   /* CIC first, unchanged */
+    int rc = ((MsgHandler)g_kh[which].run_orig)(self, msg);   /* CIC first, unchanged */
     int v = -1;
-    ((KeyGetter)g_kh[which].getter)(self, &v);
+    ((KeyGetter)g_kh[which].run_getter)(self, &v);
     alog_val(g_kh[which].tag, v);
     if (which == 1 && (v == 1 || v == 2)) v = 3 - v;      /* panel: 1 = previous, 2 = next */
     key_forward(v);
@@ -2281,6 +2380,7 @@ static int ptt_hook(void* self, void* msg) {
     return 1;
 }
 static void ptt_install(void* self) {
+    if (g_ptt_slot) return;
     unsigned long* vt = self ? (unsigned long*)dlsym(self, "_ZTVN22CPxyControlElementsMFL11CPTTButton1E") : 0;
     unsigned long* slot = vt ? vt + 8 : 0;
     unsigned long fn = slot ? *slot : 0;
@@ -2445,6 +2545,7 @@ static int roller_hook_turn(void* self, void* msg) { return roller_hook(0, self,
 static int roller_hook_push(void* self, void* msg) { return roller_hook(1, self, msg); }
 static void roller_install(void* self) {
     for (int k = 0; k < 2; ++k) {
+        if (g_rol_slot[k]) continue;
         unsigned long* vt = self ? (unsigned long*)dlsym(self, kRollerVtable[k]) : 0;
         unsigned long* slot = vt ? vt + 8 : 0;             /* vtable symbol + 32 bytes */
         unsigned long h = slot ? *slot : 0;
@@ -2461,28 +2562,146 @@ static void roller_restore() {
     }
     g_rol.down = 0;
 }
+/* ---- BMW Car Automatic Day/Night (CPxyVehicle::CDayNight_ChangeOver -> CICAA_IN_NIGHT) ----
+ * Dual-path detection so E9x retrofits work across C1A, C16A, C13 and C10:
+ *  1) Direct property read on verified 9283417A (E9x C1A), E60 and F30 builds (instant initial
+ *     state even when headlights were already on before Connect).
+ *  2) Universal SH-4 shape-verified vtable[8] listener on _ZTVN11CPxyVehicle20CDayNight_ChangeOverE
+ *     (checks status opcode 0x880c and property value +0x7c 0x757c) for C16A/C13/C10 and all
+ *     live RLS / xenon / tunnel transitions without per-build address tables. */
+static const char kDayNightVtable[] = "_ZTVN11CPxyVehicle20CDayNight_ChangeOverE";
+static unsigned long* g_dn_slot = 0;
+static unsigned long g_dn_orig = 0;
+static volatile unsigned long g_dn_prop = 0;
+static volatile int g_dn_hook_val = -1;
+static int g_dn_sent = -1;
+static int dn_code_ok(const unsigned short* code) {
+    int has_op12 = 0, has_off124 = 0;
+    for (unsigned i = 0; i + 2 <= 128; ++i) {
+        if (code[i] == 0x880c && (code[i + 1] & 0xff00) == 0x8900) has_op12 = 1;
+        if (has_op12 && code[i] == 0x757c) has_off124 = 1;
+    }
+    return has_op12 && has_off124;
+}
+static int dn_hook(void* self, void* msg) {
+    int op = *((const unsigned char*)msg + 8);
+    int rc = ((MsgHandler)g_dn_orig)(self, msg);           /* CIC first, unchanged */
+    if (op == 12 && rc == 1) {
+        int valid = *(const int*)((const char*)self + 0x64);
+        int raw = *(const int*)((const char*)self + 0x7c); /* 1 = day, 2 = night */
+        if (valid && (raw == 1 || raw == 2)) g_dn_hook_val = (raw == 2) ? 1 : 0;
+    }
+    return rc;
+}
+static void dn_install(void* self) {
+    unsigned long* vt = self ? (unsigned long*)dlsym(self, kDayNightVtable) : 0;
+    if (!vt || ((unsigned long)vt & 3UL)) return;
+    if (!g_dn_prop) {
+        static const struct { const IbaXlat* xlat; unsigned long getter, off; } kDn[] = {
+            {0,        0x08cc72e8U, 0x320cU},              /* 9283417A E9x C1A */
+            {kXlatE60, 0x08cc643cU, 0x320cU},              /* B1107-501-1121A E60 LCI */
+            {kXlatF30, 0x08cc76f0U, 0x320cU},              /* B1107-501-1123S F30 */
+        };
+        const IbaProfile* pr = iba_profile_select();
+        for (unsigned i = 0; pr && i < sizeof kDn / sizeof kDn[0]; ++i) {
+            if (pr->xlat != kDn[i].xlat || !tui_code_ptr(kDn[i].getter)) continue;
+            typedef void* (*GetVehicle)(int);
+            char* veh = (char*)((GetVehicle)kDn[i].getter)(0);
+            if (!veh) break;
+            unsigned long prop = (unsigned long)veh + kDn[i].off;
+            if (*(unsigned long*)prop == (unsigned long)(vt + 2)) {
+                g_dn_prop = prop;
+                alog("daynight car: direct CPxyVehicle property verified");
+            }
+            break;
+        }
+    }
+    if (!g_dn_slot && !iba_b0909()) {
+        unsigned long* slot = vt + 8;
+        unsigned long fn = *slot;
+        if (tui_code_ptr(fn) && dn_code_ok((const unsigned short*)fn)) {
+            g_dn_orig = fn; g_dn_slot = slot; *slot = (unsigned long)&dn_hook;
+            alog("daynight car: CDayNight_ChangeOver listener installed");
+        }
+    }
+}
+static void dn_restore() {
+    if (g_dn_slot) {
+        if (*g_dn_slot == (unsigned long)&dn_hook) *g_dn_slot = g_dn_orig;
+        g_dn_slot = 0;
+    }
+}
+static int daynight_cfg_mode() {
+    int f = open(AAP_DAYNIGHT_TXT, O_RDONLY);
+    if (f >= 0) {
+        char b[24]; int n = read(f, b, sizeof b - 1); close(f);
+        int i = 0;
+        while (i < n && (b[i] == ' ' || b[i] == '\t' || b[i] == '\r' || b[i] == '\n')) ++i;
+        if (i < n) {
+            char c = (char)(b[i] | 0x20);
+            if (c == 'c') return 2;                        /* "car" */
+            if (c == 'n' || b[i] == '1') return 1;         /* "night" */
+            if (c == 'd') {
+                if (i + 2 < n && (b[i + 1] | 0x20) == 'a' && (b[i + 2] | 0x20) == 'r') return 1; /* "dark" */
+                if (i + 1 < n && (b[i + 1] | 0x20) == 'e') return -1;                            /* "default" */
+                return 0;                                  /* "day" */
+            }
+            if (b[i] == '0' || c == 'l') return 0;         /* "0" / "light" */
+            return -1;                                     /* "auto" / "aa" */
+        }
+    }
+    return file_exists(AAP_CARNIGHT_ON) ? 2 : -1;
+}
+static int daynight_car_read() {
+    unsigned long prop = g_dn_prop;
+    if (prop && *(volatile int*)(prop + 0x64)) {
+        int raw = *(volatile int*)(prop + 0x7c);
+        if (raw == 1 || raw == 2) return raw == 2 ? 1 : 0;
+    }
+    return g_dn_hook_val;
+}
+static void daynight_tick() {
+    if (!g_aa_input) return;
+    int m = daynight_cfg_mode();
+    if (m < 0) return;
+    int v = m == 2 ? daynight_car_read() : m;
+    if (v < 0) v = g_dn_sent >= 0 ? g_dn_sent : 0;
+    if (v != g_dn_sent) alog_val("daynight -> AA night", v);
+    g_dn_sent = v;
+    g_aa_input(CICAA_IN_NIGHT, v, 0);
+}
 static void keys_install() {
-    if (g_keys_tried) return;
-    g_keys_tried = 1;
     iba_profile_select();                                  /* iba_a() needs the build profile */
     void* self = dlopen(0, 2);
     for (int k = 0; k < 2; ++k) {
         KeyHook& h = g_kh[k];
+        if (h.slot) continue;
         unsigned long* vt = self ? (unsigned long*)dlsym(self, h.vtable) : 0;
         unsigned long* slot = vt ? vt + 8 : 0;             /* vtable symbol + 32 bytes */
-        h.orig = iba_a(h.orig); h.getter = iba_a(h.getter);  /* this HmiMain build */
-        const unsigned long* g = (const unsigned long*)h.getter;
-        int ok = slot && *slot == h.orig && g[0] == kKeyGetterSig[0] && g[1] == kKeyGetterSig[1] && g[2] == kKeyGetterSig[2];
-        if (ok) { h.slot = slot; *slot = (unsigned long)h.hook; }   /* one aligned store */
+        unsigned long orig = iba_a(h.orig), getter = iba_a(h.getter);  /* this HmiMain build */
+        const unsigned long* g = (const unsigned long*)getter;
+        int ok = slot && *slot == orig && g[0] == kKeyGetterSig[0] && g[1] == kKeyGetterSig[1] && g[2] == kKeyGetterSig[2];
+        if (ok) { h.run_orig = orig; h.run_getter = getter; h.slot = slot; *slot = (unsigned long)h.hook; }
         alog_val(k ? "keys panel hook" : "keys mfl hook", ok ? 1 : slot ? (int)*slot : 0);
     }
     ptt_install(self);
     roller_install(self);
     tui_key_install(self);
+    dn_install(self);
+    g_dn_sent = -1;
 }
 static void keys_restore() {
-    for (int k = 0; k < 2; ++k) if (g_kh[k].slot) { *g_kh[k].slot = g_kh[k].orig; g_kh[k].slot = 0; }
-    if (g_ptt_slot) { *g_ptt_slot = g_ptt_orig; g_ptt_slot = 0; }
+    for (int k = 0; k < 2; ++k) {
+        if (g_kh[k].slot) {
+            if (*g_kh[k].slot == (unsigned long)g_kh[k].hook) *g_kh[k].slot = g_kh[k].run_orig;
+            g_kh[k].slot = 0;
+        }
+    }
+    g_key_held = 0;
+    if (g_ptt_slot) {
+        if (*g_ptt_slot == (unsigned long)&ptt_hook) *g_ptt_slot = g_ptt_orig;
+        g_ptt_slot = 0;
+    }
     roller_restore();
     tui_key_restore();
 }
@@ -2575,6 +2794,7 @@ static void map_handlers_init(bmw::PluginApp* app, const KeyHandler& keys, const
         m2 = (AddMap2)dlsym(hs[i], kM2);
     }
     if (m1 && m2) {
+        g_has_vis_event = 1;
         m1(app, AA_KEYS, keys);
         m2(app, AA_SCREEN, 1, focus);
         { KeyHandler vis = {app, &onVisible}; m2(app, AA_SCREEN, AA_EVENT_VISIBLE, vis); }
@@ -2627,6 +2847,7 @@ static void tui_hook_restore() {
 static void hmi_start(bmw::PluginApp* app) {
     put_file(AAP_LOADED, AAP_VERSION "\n");   /* always, logging or not: the installer reads it (MOST connector id) */
     g_logs = file_exists(AAP_LOGS_ON); aal1_logs = g_logs;
+    g_wireless_mode = file_exists(AAP_WIRELESS_ON);
     logs_cap();
     KeyHandler keys = {app, &onKeys}, focus = {app, &onFocus}, page = {app, &onPageFocus};
     map_handlers_init(app, keys, focus, page);
@@ -2650,6 +2871,7 @@ static bool hmi_stop(void* app) {
     if (g_aux_tid_ok) { pthread_join(g_aux_tid, 0); g_aux_tid_ok = 0; }
     if (!poll_join()) return false;
     keys_restore();
+    dn_restore();
     tui_hook_restore();
     auto_runtime_shutdown();
     if (g_iba_target_live && pthread_self() == g_iba_tid) {

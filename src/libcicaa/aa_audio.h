@@ -258,8 +258,9 @@ static int audio_dispatch(aa_t *a,int ch,int id,const unsigned char *b,size_t n)
                 a->lg("V56 AAC ch4 frame#%lu %u bytes: %02x %02x %02x %02x %02x %02x %02x %02x",s->frames,(unsigned)count,
                       q[0],count>1?q[1]:0,count>2?q[2]:0,count>3?q[3]:0,count>4?q[4]:0,count>5?q[5]:0,count>6?q[6]:0,count>7?q[7]:0); }
         } else {
+            extern int cicaa_logging(void);
             aring_put(ch-4,b+off,count);
-            if (ch == 4) {
+            if (ch == 4 && (!music.signal_seen || cicaa_logging())) {
                 unsigned peak = aring_peak(b + off, (unsigned)count);
                 if (peak > music.peak) music.peak = peak;
                 if (!music.signal_seen && peak > 64) {

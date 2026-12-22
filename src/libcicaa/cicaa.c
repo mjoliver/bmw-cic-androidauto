@@ -27,11 +27,15 @@
 #include "aa_usb.h"
 #include "cic_entropy.h"
 #include "aap_paths.h"
+#include "aap_alog.h"
 
 static char g_status[128] = "not started";
 static char g_result[192] = "";
 static volatile int g_busy = 0;
 static int g_logon = 0;
+static FILE *g_logf = 0;
+
+int cicaa_logging(void) { return g_logon; }
 
 static double now_s(void)
 {
@@ -43,16 +47,22 @@ static double g_t0;
 static void lg(const char *fmt, ...)
 {
     char line[320];
-    int p, fd;
+    int p, k, n;
     va_list ap;
     if (!g_logon) return;
     p = snprintf(line, sizeof line, "[%7.2f] ", now_s() - g_t0);
+    if (p < 0 || p >= (int)sizeof line - 2) return;
     va_start(ap, fmt);
-    vsnprintf(line + p, sizeof line - p, fmt, ap);
+    k = vsnprintf(line + p, sizeof line - (size_t)p - 1, fmt, ap);
     va_end(ap);
-    fd = open(AAP_LOGDIR "/cicaa.log", O_WRONLY | O_CREAT | O_APPEND, 0644);
-    if (fd < 0) return;
-    write(fd, line, strlen(line)); write(fd, "\n", 1); close(fd);
+    n = k < 0 ? p : (p + k > (int)sizeof line - 2 ? (int)sizeof line - 2 : p + k);
+    line[n++] = '\n';
+    if (g_alog.on) {
+        alog_line(line, (unsigned)n);
+    } else {
+        int fd = open(AAP_LOGDIR "/cicaa.log", O_WRONLY | O_CREAT | O_APPEND, 0644);
+        if (fd >= 0) { write(fd, line, (size_t)n); close(fd); }
+    }
 }
 static void st(const char *s) { snprintf(g_status, sizeof g_status, "%s", s); lg("STATUS %s", s); }
 
@@ -137,7 +147,11 @@ static void *worker(void *arg)
         if (fd >= 0) { write(fd, version, sizeof(version) - 1); close(fd); }
     }
     g_logon = access(AAP_LOGS_ON, F_OK) == 0;
-    if (g_logon) mkdir(AAP_LOGDIR, 0755);
+    if (g_logon) {
+        mkdir(AAP_LOGDIR, 0755);
+        g_logf = fopen(AAP_LOGDIR "/cicaa.log", "a");
+        if (g_logf) alog_open(g_logf);
+    }
     lg("=== libcicaa " AAP_VERSION " ===");
     session_prio();
     crt = slurp(AAP_DIR "/hu.crt", &cn);
@@ -146,6 +160,8 @@ static void *worker(void *arg)
         free(crt); free(key);
         snprintf(g_result, sizeof g_result, "hu.crt/hu.key missing (put AAHU.CRT/AAHU.KEY on the USB stick and reinstall)");
         st("AA certificate missing");
+        alog_close();
+        if (g_logf) { fclose(g_logf); g_logf = 0; }
         g_busy = 0;
         return 0;
     }
@@ -156,6 +172,7 @@ static void *worker(void *arg)
     {
         extern int g_aa_stale_frames;
         extern int g_aa_lost;
+        extern int g_aa_usb_err;
         int tries;
         g_aa_lost = 0;
         for (tries = 0; tries < 2; ++tries) {
@@ -168,15 +185,18 @@ static void *worker(void *arg)
             }
             stage = aa_session(&t, &pki, lg, st, sum, sizeof sum);
             snprintf(g_result, sizeof g_result, "stage %d/7: %s", stage, sum);
-            /* V61 (issue 45): version answered, TLS not, and frames of an old session seen:
-               the phone is stuck in the session that broke. USB reset of the phone and one
-               more attempt (it enumerates again and starts AA afresh). */
-            if (tries == 0 && stage == 1 && g_aa_stale_frames > 0) {
-                lg("V61 phone stuck in an old session (%d stale frames) -> USB reset, retry", g_aa_stale_frames);
+            /* V61 (issue 45 / #150): either the phone answered version with stale encrypted
+               frames from an earlier broken session, or an active stage-7 session just dropped
+               on a USB bulk-IN transport error. Reset USB immediately instead of burning two
+               reconnect cycles (~60 s -> ~10 s recovery, including wireless dongles). */
+            if (tries == 0 && ((stage == 1 && g_aa_stale_frames > 0) || (stage >= 7 && g_aa_lost && g_aa_usb_err))) {
+                lg("V61 %s (stale=%d usb_err=%d) -> USB reset, retry",
+                   g_aa_usb_err ? "USB bulk drop during active session" : "phone stuck in an old session",
+                   g_aa_stale_frames, g_aa_usb_err);
                 st("AA: resetting the phone's USB");
                 aa_usb_reset();
                 aa_usb_close();
-                sleep(3);
+                sleep(2);
                 continue;
             }
             st(stage >= 7 ? "Session ended" : "Session ended with error");
@@ -186,6 +206,8 @@ static void *worker(void *arg)
     }
     free(crt); free(key);
     lg("RESULT %s", g_result);
+    alog_close();
+    if (g_logf) { fclose(g_logf); g_logf = 0; }
     g_busy = 0;
     return 0;
 }

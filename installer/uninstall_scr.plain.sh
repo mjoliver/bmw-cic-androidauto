@@ -11,7 +11,19 @@
 # Report: AAUNINSTALL.TXT on the stick. Nothing else on the CIC is touched.
 PATH=/bin:/usr/bin:/sbin:/usr/sbin:/opt/bin:/mnt/EFS_RO/opt/bin:/mnt/EFS_RO/bin:/proc/boot
 export PATH
+umask 022
+if ! type rmdir >/dev/null 2>&1; then
+ rmdir() {
+  for RD in "$@"; do
+   for RF in "$RD"/* "$RD"/.[!.]*; do [ -e "$RF" ] && { echo "rmdir: $RD: not empty"; return 1; }; done
+   rm -r "$RD" || return 1
+  done
+ }
+fi
 USB=/fs/usb0
+for C in "${0%/*}" /fs/usb0 /fs/usb1 /fs/usb2 /mnt/usb0 /mnt/usb1 /fs/umass0 /fs/umass1 /mnt/umass0 /mnt/umass1 /fs/umass* /mnt/umass*; do
+ [ -d "$C/AAPUNINST" ] && { USB=$C; break; }
+done
 MARK="$USB/AAPUNINST"
 LOG="$USB/AAUNINSTALL.TXT"
 DIR=/mnt/hbdebug/aap
@@ -25,6 +37,14 @@ trap 'flush' EXIT
 date 2>/dev/null
 CHANGED=0
 
+# Wait up to 60 s for the PATA HDD (/mnt/hbdebug) if the stick was inserted shortly after boot.
+I=0
+while [ ! -d /mnt/hbdebug ] || { [ ! -d "$DIR" ] && ! mount 2>/dev/null | grep hbdebug >/dev/null; }; do
+ [ "$I" -ge 60 ] && break
+ [ "$I" = 0 ] && echo "HDD_WAIT up to 60 s for /mnt/hbdebug"
+ sleep 1; I=$((I+1))
+done
+
 # reboot helper: keep a copy in /tmp before the HDD folder goes away
 if [ -f "$DIR/dspload" ]; then cp "$DIR/dspload" "$V" && chmod 755 "$V"
 elif [ -f "$MARK/dspload" ]; then cp "$MARK/dspload" "$V" && chmod 755 "$V"; fi
@@ -32,9 +52,15 @@ elif [ -f "$MARK/dspload" ]; then cp "$MARK/dspload" "$V" && chmod 755 "$V"; fi
 # ---- 1. logs ----
 if [ -d "$DIR/logs" ]; then
  [ -d "$USB/AALOGS" ] || mkdir "$USB/AALOGS"   # no mkdir -p on every CIC
+ LOGDST="$USB/AALOGS"
+ I=1
+ while [ "$I" -le 99 ]; do
+  if mkdir "$USB/AALOGS/$I" 2>/dev/null; then LOGDST="$USB/AALOGS/$I"; break; fi
+  I=$((I+1))
+ done
  for F in "$DIR"/logs/*; do
   [ -f "$F" ] || continue
-  cp "$F" "$USB/AALOGS/${F##*/}" && echo "LOG_COPIED ${F##*/}"
+  cp "$F" "$LOGDST/${F##*/}" && echo "LOG_COPIED ${F##*/}"
  done
 fi
 flush
