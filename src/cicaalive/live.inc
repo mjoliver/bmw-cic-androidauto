@@ -496,17 +496,11 @@ static int live_once(ring_hdr *r, uint32_t vlead)
                 }
             }
             if (cpr_prefix) {
-                static unsigned char combo[512 * 1024];
                 cpr_prefix = 0;
-                if (cm.sei_n + h.len <= sizeof combo) {
-                    memcpy(combo, cm.sei, cm.sei_n); memcpy(combo + cm.sei_n, rbuf + rp + sizeof h, h.len);
-                    if (video_data(combo, cm.sei_n + h.len) || pkt_flush()) { rc = 1; break; }
-                    goto sent;
-                }
-                if (video_data(cm.sei, cm.sei_n)) { rc = 1; break; }
+                if (video_data2(cm.sei, cm.sei_n, rbuf + rp + sizeof h, h.len) || pkt_flush()) { rc = 1; break; }
+            } else {
+                if (video_data(rbuf + rp + sizeof h, h.len) || pkt_flush()) { rc = 1; break; }
             }
-            if (video_data(rbuf + rp + sizeof h, h.len) || pkt_flush()) { rc = 1; break; }
-sent:
             g_fc_sent++;
             vf_sent(frames ? pts : 0, h.len, now_us());
             cpr.rx_us[cpr.sent & 63u] = h.pts_us;
@@ -615,7 +609,7 @@ static int live(int secs_unused)
               if (!strcmp(w, "pts")) g_vmode = 0;
               else if (!strcmp(w, "nopts")) g_vmode = 1;
               else if (!strcmp(w, "pts-1")) g_vmode = 2;
-              else if (sscanf(w, "%u", &v) == 1 && v >= 50 && v <= 2000) lg("vlead_ms.txt: %u ms ignored, %u ms used", v, (unsigned)(vlead / 1000u));
+              else if (sscanf(w, "%u", &v) == 1 && v >= 20 && v <= 2000) { vlead = (uint32_t)v * 1000u; lg("vlead_ms.txt: %u ms", v); }
               while (fscanf(fp, "%15s", w2) == 1) {          /* optional words, any order */
                   if (!strcmp(w2, "dbg100")) g_dbglvl = 100;
                   else if (!strcmp(w2, "flowctl")) g_flowctl = 1;

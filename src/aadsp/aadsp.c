@@ -72,7 +72,7 @@ typedef int (*cmd_cb)(void *ch, unsigned size, const unsigned char *data, void *
 typedef int (*buf_cb)(void *ch, unsigned x, void *user);
 typedef struct { int fd; unsigned char *ptr; int id; } dsp_mem;
 int dspipc_create(const char *path, void **h);
-int dspipc_destroy(void **h);
+int dspipc_destroy(void *h);
 int dspipc_alloc(void *h, unsigned size, dsp_mem *m);
 int dspipc_free(void *h, dsp_mem *m);
 int dspipc_opencommandchannel_prio(void *h, int chan, cmd_cb cb, void *user, void **ch, int prio);
@@ -178,7 +178,7 @@ static void dsp_close(void)
     if (g_strm) { lg("drain rc=%d", dspipc_drain(g_strm)); lg("close stream rc=%d", dspipc_closechannel(g_strm)); }
     if (g_cmd) lg("close command rc=%d", dspipc_closechannel(g_cmd));
     while (g_nmem) { --g_nmem; lg("free rc=%d", dspipc_free(g_h, &g_mem[g_nmem])); }
-    if (g_h) lg("destroy rc=%d", dspipc_destroy(&g_h));
+    if (g_h) lg("destroy rc=%d", dspipc_destroy(g_h));
     g_cmd = g_strm = g_h = 0;
 }
 
@@ -314,6 +314,9 @@ static struct {
     int primed, reprime_under, adj_n;
     unsigned settle_at;                     /* ms, 0 = off */
     int32_t ema;                            /* level << 8 */
+    uint32_t rs_phase;                      /* 0.32 fractional position between FIFO frames */
+    int32_t rs_err;                         /* smoothed distance from target, frames << 8 */
+    unsigned hist_n;                        /* valid history frames behind g_rpos in this stream */
     /* counters (total / since the last STAT) */
     unsigned long under, drops, inserts, trims, silence, under_p, drops_p, inserts_p, trims_p, silence_p, waits_p;
     unsigned lmin, lmax; unsigned long long lsum, ln;
@@ -332,6 +335,7 @@ static unsigned level_now(void)
     if (!media_on()) { if (g_ring) g_rpos = g_ring->wpos[0]; F.primed = 0; return 0; }
     if (g_ring->gen[0] != g_gen) {
         g_gen = g_ring->gen[0]; g_rpos = g_ring->wpos[0]; F.primed = 0; F.reprime_under = 0; F.settle_at = 0;
+        F.rs_phase = 0; F.rs_err = 0; F.hist_n = 0;
         lg("ring new stream gen=%u: primes %u ms", g_gen, fr_ms(F.target));
     }
     lv = (g_ring->wpos[0] - g_rpos) / 4u;
@@ -342,12 +346,111 @@ static unsigned level_now(void)
     }
     return lv;
 }
-static void drop(unsigned n) { g_rpos += n * 4u; }
+static void drop(unsigned n) { g_rpos += n * 4u; F.hist_n += n; }
 static void get_frame(unsigned i, short *lr)
 {
     const uint8_t *d = aring_data(g_ring, 0);
     unsigned o = (g_rpos + i * 4u) & (ARING_CH - 1);
     memcpy(lr, d + o, 4);
+}
+static void get_frame_rel(int rel, short *lr)
+{
+    const uint8_t *d;
+    unsigned o;
+    if (rel < 0 && (unsigned)(-rel) > F.hist_n) { lr[0] = lr[1] = 0; return; }
+    d = aring_data(g_ring, 0);
+    o = (unsigned)((int)g_rpos + rel * 4) & (ARING_CH - 1);
+    memcpy(lr, d + o, 4);
+}
+
+/* 16-tap Blackman windowed-sinc polyphase resampler (ported from bmw-cic-mmi 8fbff78,
+ * self-contained without -lm so aadsp links cleanly against libc alone). Smoothly tracks
+ * clock drift between the phone and the dra300 DSP crystal instead of dropping single frames. */
+#define RS_TAPS   16
+#define RS_PHASES 128
+#define RS_SPARE  12u
+#define RS_ERR_MS 60u
+#define RS_SHIFT  8
+#define RS_BACK_S 30u
+static float g_rs[RS_PHASES + 1][RS_TAPS];
+static int g_rs_ready;
+
+static double rs_sin(double x)
+{
+    const double pi = 3.14159265358979323846, two_pi = 6.28318530717958647692, half_pi = 1.57079632679489661923;
+    double x2;
+    while (x > pi) x -= two_pi;
+    while (x < -pi) x += two_pi;
+    if (x > half_pi) x = pi - x;
+    else if (x < -half_pi) x = -pi - x;
+    x2 = x * x;
+    return x * (1.0 - x2 / 6.0 * (1.0 - x2 / 20.0 * (1.0 - x2 / 42.0 *
+               (1.0 - x2 / 72.0 * (1.0 - x2 / 110.0 * (1.0 - x2 / 156.0 * (1.0 - x2 / 210.0)))))));
+}
+static double rs_cos(double x) { return rs_sin(x + 1.57079632679489661923); }
+
+static void rs_init(void)
+{
+    const double pi = 3.14159265358979323846;
+    int p, k;
+    if (g_rs_ready) return;
+    for (p = 0; p <= RS_PHASES; p++) {
+        double f = (double)p / RS_PHASES, sum = 0.0, v[RS_TAPS];
+        for (k = 0; k < RS_TAPS; k++) {
+            double x = (double)k - (double)(RS_TAPS / 2 - 1) - f;
+            double a = 2.0 * pi * (x + (double)(RS_TAPS / 2)) / (double)RS_TAPS;
+            double sc = (x > -1e-9 && x < 1e-9) ? 1.0 : rs_sin(pi * x) / (pi * x);
+            v[k] = sc * (0.42 - 0.5 * rs_cos(a) + 0.08 * rs_cos(2.0 * a));
+            sum += v[k];
+        }
+        for (k = 0; k < RS_TAPS; k++) g_rs[p][k] = (float)(v[k] / sum);
+    }
+    g_rs_ready = 1;
+}
+
+static short rs_sat16(float v)
+{
+    int32_t i = (int32_t)(v >= 0.0f ? v + 0.5f : v - 0.5f);
+    return (short)(i > 32767 ? 32767 : i < -32768 ? -32768 : i);
+}
+
+static void media_resample(short *out)
+{
+    float x[2 * (PF + RS_TAPS + 4)];
+    int32_t max_e = (int32_t)ms_fr(RS_ERR_MS), err = (F.ema >> 8) - (int32_t)F.target, r, moved;
+    int64_t pos = (int64_t)F.rs_phase;
+    unsigned i, n;
+    if (err > max_e) err = max_e;
+    if (err < -max_e) err = -max_e;
+    F.rs_err += (err * 256 - F.rs_err) >> RS_SHIFT;
+    r = (int32_t)((int64_t)F.rs_err * (int64_t)((1ull << 32) / (RATE * RS_BACK_S)) / 256);
+    for (i = 0; i < PF + RS_TAPS + 4; i++) {
+        short s[2];
+        get_frame_rel((int)i - RS_TAPS / 2, s);
+        x[2 * i] = (float)s[0];
+        x[2 * i + 1] = (float)s[1];
+    }
+    for (n = 0; n < PF; n++, pos += r) {
+        uint32_t f = (uint32_t)pos;
+        uint32_t step = 0xffffffffu / RS_PHASES + 1u;
+        uint32_t ph = f / step;
+        const float *in = x + 2 * ((int32_t)n + (int32_t)(pos >> 32) + 1);
+        const float *a = g_rs[ph], *b = g_rs[ph + 1u];
+        float g = (float)(f - ph * step) * ((float)RS_PHASES / 4294967296.0f);
+        float l0 = 0.0f, l1 = 0.0f, r0 = 0.0f, r1 = 0.0f;
+        for (i = 0; i < RS_TAPS; i++) {
+            float lv = in[2 * i], rv = in[2 * i + 1], ca = a[i], cb = b[i];
+            l0 += lv * ca; r0 += rv * ca;
+            l1 += lv * cb; r1 += rv * cb;
+        }
+        out[2 * n] = rs_sat16(l0 + g * (l1 - l0));
+        out[2 * n + 1] = rs_sat16(r0 + g * (r1 - r0));
+    }
+    moved = (int32_t)(pos >> 32);
+    F.rs_phase = (uint32_t)pos;
+    drop((unsigned)((int32_t)PF + moved));
+    if (moved > 0) { F.drops += (unsigned long)moved; F.drops_p += (unsigned long)moved; }
+    else if (moved < 0) { F.inserts += (unsigned long)(-moved); F.inserts_p += (unsigned long)(-moved); }
 }
 /* between writes, evenly in time: the smoothed level, and a late burst far above the target cut back */
 static void level_sample(void)
@@ -364,11 +467,10 @@ static void level_sample(void)
     }
 }
 
-/* one pack of media (or silence) into out; the port's media_take */
+/* one pack of media (resampled to the DSP's clock, or silence) into out */
 static void media_take(short *out)
 {
-    unsigned lv = level_now(), need, i, n, k;
-    int adj = 0;
+    unsigned lv = level_now(), i;
     memset(out, 0, PF * 4u);
     if (lv < F.lmin) F.lmin = lv;
     if (lv > F.lmax) F.lmax = lv;
@@ -384,53 +486,68 @@ static void media_take(short *out)
             lv -= cut;
             F.settle_at = now_ms() + TRIM_SETTLE_MS; if (!F.settle_at) F.settle_at = 1;
         } else if (F.reprime_under) { F.settle_at = now_ms() + TRIM_SETTLE_MS; if (!F.settle_at) F.settle_at = 1; }
-        F.primed = 1; F.reprime_under = 0; F.adj_n = 0; F.ema = (int32_t)(F.target << 8);
+        F.primed = 1; F.reprime_under = 0; F.adj_n = 0; F.rs_phase = 0; F.ema = (int32_t)(F.target << 8);
     }
     if (F.settle_at && (int)(now_ms() - F.settle_at) >= 0) {
         F.settle_at = 0;
         if (lv > F.target + F.burst / 2u + 5u * F.band) {
             unsigned keep = F.target + F.burst / 2u;
-            drop(lv - keep); F.trims++; F.trims_p++; F.ema = (int32_t)(F.target << 8); F.adj_n = 0;
+            drop(lv - keep); F.trims++; F.trims_p++; F.ema = (int32_t)(F.target << 8); F.adj_n = 0; F.rs_phase = 0;
             if (F.trims <= 10 || F.trims % 50 == 0)
                 lg("late burst: %u ms queued after it settled: oldest %u ms dropped (trim %lu)", fr_ms(lv), fr_ms(lv - keep), F.trims);
             lv = keep;
         }
     }
-    {   /* drift: hold the smoothed level at the target */
-        int32_t err = (F.ema >> 8) - (int32_t)F.target, mag = err < 0 ? -err : err, every;
-        if (mag > (int32_t)F.band) {
-            every = mag > 4 * (int32_t)F.band ? 1 : mag > 2 * (int32_t)F.band ? 4 : 16;
-            if (++F.adj_n >= every) { F.adj_n = 0; adj = err > 0 ? 1 : -1; }
-        } else F.adj_n = 0;
-    }
-    need = PF + (unsigned)adj;
-    if (lv < need) {                        /* underrun: what is there, then silence; primes again */
-        for (i = 0; i < lv; i++) get_frame(i, out + 2 * i);
+    if (lv < PF + RS_SPARE) {               /* underrun: what is there, then silence; primes again */
+        unsigned copy = lv < PF ? lv : PF;
+        for (i = 0; i < copy; i++) get_frame(i, out + 2 * i);
         drop(lv);
-        F.primed = 0; F.reprime_under = 1; F.settle_at = 0;
-        F.under++; F.under_p++; F.silence += PF - lv; F.silence_p += PF - lv;
+        F.primed = 0; F.reprime_under = 1; F.settle_at = 0; F.rs_phase = 0;
+        F.under++; F.under_p++; F.silence += PF - copy; F.silence_p += PF - copy;
         if (F.under <= 20 || F.under % 50 == 0)
             lg("underrun: FIFO dry (%u frames for a pack of %u): silence until %u ms are queued (underrun %lu)",
                lv, PF, fr_ms(F.target), F.under);
         return;
     }
-    k = PF / 2u;
-    for (i = 0, n = 0; n < PF; i++, n++) {
-        short s[2], t[2];
-        get_frame(i, s);
-        if (adj > 0 && i == k) {
-            get_frame(i + 1, t);
-            out[2 * n] = (short)(((int)s[0] + t[0]) >> 1); out[2 * n + 1] = (short)(((int)s[1] + t[1]) >> 1);
-            i++; continue;
-        }
-        out[2 * n] = s[0]; out[2 * n + 1] = s[1];
-        if (adj < 0 && i == k && n + 1 < PF) {
-            get_frame(i + 1, t); n++;
-            out[2 * n] = (short)(((int)s[0] + t[0]) >> 1); out[2 * n + 1] = (short)(((int)s[1] + t[1]) >> 1);
-        }
+    media_resample(out);
+}
+
+/* Optional volume boost (boost.txt 1..12 dB, or boost.on = +4.5 dB) and smooth -9 dB media
+ * ducking while mix-voice plays navigation/Assistant prompts over 0x80 (nosvs.on / Asian CIC). */
+static int g_boost_q12 = 4096;
+static int g_duck_q12 = 4096;
+static unsigned g_voice_hold_ms;
+static int boost_load(void)
+{
+    static const int kDbQ12[13] = {
+        4096, 4596, 5157, 5786, 6491, 7283, 8173, 9170, 10289, 11544, 12953, 14533, 16306
+    };
+    unsigned db = read_num(AAP_BOOST_TXT, 0, 1, 12);
+    if (db >= 1 && db <= 12) { lg("volume boost: +%u dB (boost.txt)", db); return kDbQ12[db]; }
+    if (access(AAP_BOOST_ON, F_OK) == 0) { lg("volume boost: +4.5 dB (boost.on)"); return 6881; }
+    return 4096;
+}
+static void media_gain_duck(short *out)
+{
+    int want_duck = 0;
+    unsigned i;
+    if (mix_voice && g_ring) {
+        unsigned now = now_ms();
+        if (g_ring->active[1] || voice_mix.pos != g_ring->wpos[1]) g_voice_hold_ms = now;
+        if (g_voice_hold_ms && now - g_voice_hold_ms < 250u) want_duck = 1;
     }
-    drop(i);
-    if (adj > 0) { F.drops++; F.drops_p++; } else if (adj < 0) { F.inserts++; F.inserts_p++; }
+    if (!want_duck && g_duck_q12 == 4096 && g_boost_q12 == 4096) return;
+    for (i = 0; i < PF; ++i) {
+        int target_q12 = want_duck ? 1448 : 4096; /* -9 dB while prompt speaks */
+        int gain, l, r;
+        if (g_duck_q12 > target_q12) { g_duck_q12 -= 3; if (g_duck_q12 < target_q12) g_duck_q12 = target_q12; }
+        else if (g_duck_q12 < target_q12) { g_duck_q12 += 2; if (g_duck_q12 > target_q12) g_duck_q12 = target_q12; }
+        gain = (g_boost_q12 * g_duck_q12) >> 12;
+        l = ((int)out[2 * i] * gain + 2048) >> 12;
+        r = ((int)out[2 * i + 1] * gain + 2048) >> 12;
+        out[2 * i] = (short)(l > 32767 ? 32767 : l < -32768 ? -32768 : l);
+        out[2 * i + 1] = (short)(r > 32767 ? 32767 : r < -32768 ? -32768 : r);
+    }
 }
 
 /* Car test: after the AA assistant spoke, the DSP took 8 packs per restart and then
@@ -494,6 +611,9 @@ static int ring_main(int dec)
     int rc, first = 1, cur = 0;
     signal(SIGTERM, on_term); signal(SIGINT, on_term); signal(SIGPIPE, SIG_IGN);
     if (g_log) alog_open(g_log);
+    rs_init();
+    g_boost_q12 = boost_load();
+    g_duck_q12 = 4096; g_voice_hold_ms = 0;
     packs_per = read_num(AAP_DIR "/dra300_packs.txt", PACKS_MAX, 1, PACKS_MAX);
     memset(&F, 0, sizeof F);
     F.target = ms_fr(read_num(AAP_DIR "/dra300_ms.txt", 600, 60, 1000));
@@ -565,8 +685,8 @@ restart:
             h[17] = 0x01; h[18] = 2; h[19] = 16;
             be32(h + 20, RATE); be32(h + 24, (unsigned)((unsigned long long)pos_ms_frames * 1000u / RATE));
             media_take((short *)(h + 32));
-            /* Measure music before voice/system mixing. */
-            {
+            /* Measure music before voice/system mixing (skip per-sample scan once confirmed unless logging). */
+            if (!F.signal_seen || g_log) {
                 unsigned peak = aring_peak(h + 32, PF * 4u);
                 if (peak > F.media_peak) F.media_peak = peak;
                 if (!F.signal_seen && peak > 64) {
@@ -574,6 +694,7 @@ restart:
                     lg("media first signal peak=%u", peak);
                 }
             }
+            media_gain_duck((short *)(h + 32));
             if (g_ring) {
                 mix_mono((short *)(h + 32), 2, &sys_mix);
                 if (mix_voice) mix_mono((short *)(h + 32), 1, &voice_mix);

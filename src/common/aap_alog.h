@@ -44,6 +44,10 @@ static void alog_line(const char *s, unsigned n)
 {
     if (!g_alog.on || !n) return;
     pthread_mutex_lock(&g_alog.mu);
+    if (!g_alog.on || g_alog.quit) {
+        pthread_mutex_unlock(&g_alog.mu);
+        return;
+    }
     if (g_alog.lost) {
         char m[64];
         int k = snprintf(m, sizeof m, "LOG %lu lines lost (buffer full)\n", g_alog.lost);
@@ -89,22 +93,37 @@ static void *alog_main(void *u)
 
 static int alog_open(FILE *f)
 {
-    if (!f || g_alog.on) return -1;
+    if (!f) return -1;
+    pthread_mutex_lock(&g_alog.mu);
+    if (g_alog.on) { pthread_mutex_unlock(&g_alog.mu); return -1; }
     g_alog.f = f; g_alog.r = g_alog.w = 0; g_alog.lost = 0; g_alog.quit = 0;
-    if (pthread_create(&g_alog.tid, 0, alog_main, 0) != 0) return -1;
     g_alog.on = 1;
+    if (pthread_create(&g_alog.tid, 0, alog_main, 0) != 0) {
+        g_alog.on = 0; g_alog.f = 0;
+        pthread_mutex_unlock(&g_alog.mu);
+        return -1;
+    }
+    pthread_mutex_unlock(&g_alog.mu);
     return 0;
 }
 
 static void alog_close(void)
 {
-    if (!g_alog.on) return;
+    pthread_t tid;
     pthread_mutex_lock(&g_alog.mu);
+    if (!g_alog.on || g_alog.quit) {
+        pthread_mutex_unlock(&g_alog.mu);
+        return;
+    }
     g_alog.quit = 1;
+    tid = g_alog.tid;
     pthread_cond_signal(&g_alog.cv);
     pthread_mutex_unlock(&g_alog.mu);
-    pthread_join(g_alog.tid, 0);
+    pthread_join(tid, 0);
+    pthread_mutex_lock(&g_alog.mu);
     g_alog.on = 0;
+    g_alog.f = 0;
+    pthread_mutex_unlock(&g_alog.mu);
 }
 
 /* Signal handler: no locks. Whatever is buffered and not yet taken by the writer. */
