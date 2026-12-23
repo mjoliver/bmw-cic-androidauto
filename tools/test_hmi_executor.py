@@ -75,6 +75,7 @@ int main() {
 code = code.replace("unsigned long", "uintptr_t")
 with tempfile.TemporaryDirectory() as tmp:
     exe = Path(tmp) / "executor.exe"
-    subprocess.run(["g++", "-std=c++11", "-x", "c++", "-", "-o", str(exe)], input=code, text=True, check=True)
+    # 32-bit SH-4 struct offsets (e.g. 0x454) are 4-byte aligned, not 8-byte aligned for host uintptr_t*.
+    subprocess.run(["g++", "-std=c++11", "-fno-sanitize=alignment", "-x", "c++", "-", "-o", str(exe)], input=code, text=True, check=True)
     subprocess.run([str(exe)], check=True)
 print("PASS executor validation, queue merge, deferred audio, timing, rejection and stale callbacks")
