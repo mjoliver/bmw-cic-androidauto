@@ -156,6 +156,28 @@ Settings that require an Android Auto service-discovery or audio-writer restart 
 
 ---
 
+## First-Drive Verification & Real-Car Test Plan
+
+Enable **Logging** on the Android Auto plugin page before your first test session. Afterwards, insert the install USB stick for ~20 seconds to automatically collect `AALOGS/<n>/`, `AAINSTALL.TXT`, and `AASETTINGS.TXT` (without triggering a reboot), then turn **Logging** off for daily driving.
+
+### 1. Core Driveway Smoke Checks (~5 min)
+1. **Install Report:** Check `AAINSTALL.TXT` (`INSTALL: OK`, detected `HmiMain` profile and DM642 DSP size) and `AASETTINGS.TXT` (`REMOTE_HMI=aktiv`, `driver_side=right`).
+2. **Connection & RHD Layout:** Enable **AA Audio**, press **Connect**, and verify startup reaches `100%` within ~5–8 s, fills the `1280×480` 8.8" screen, docks the AA status/navigation rail on the **right** (`rhd.on`), and logs `AA GCM receive kernel: sh4` in `cicaa.log`.
+3. **Controls & Reverse/PDC Guard:** Test rotary spin, 4-way tilt, push, `BACK`, and hardkeys (`NAV`, `CD/MEDIA`, `TEL`, `MENU`). Shift into **Reverse** and verify PDC / camera takes over cleanly with normal colours and returns to AA ~1.5 s after shifting out of Reverse.
+4. **MOST Audio & CCC → CIC Retrofit Voice Check:** Play music for 2–3 minutes over **AA Audio** (confirm zero periodic drift clicks and compare loudness vs. FM/DAB; adjust **Settings → Volume Boost** if needed). Trigger Google Assistant via the steering-wheel **Voice** button — if your retrofitted CIC lacks the `0017` SVS FSC and produces no spoken reply on `0x58`, enable **Settings → Voice Mix → ON**, reconnect, and verify `-9 dB` music ducking + clear spoken prompts over `dra300`.
+
+### 2. Fork Features Requiring Real-Car Hardware Verification
+These features are verified across the 30 Ubuntu ASan/UBSan host suites and SH-4/C64x simulators, and should be validated on real vehicle hardware:
+* **BMW Rain/Light Sensor Auto Night Mode (`carnight.on`):** Toggle dipped headlights ON/OFF (or cover the windscreen light sensor) while Google Maps is displayed — verify ~1 s automatic Day ↔ Night switching, night-start dark theme without a white flash, and live `Car Sensor → Always Night → Always Day` cycling in **Settings**.
+* **`30 FPS Lock` (`fps30.on`) vs. `25 FPS`:** Compare map panning smoothness and iDrive controller responsiveness on dense 3D maps between `30 FPS Lock: ON` and `OFF`.
+* **`Sharp Text` (`limrange.on`):** Compare small street-label edges and dark-mode black levels with `Sharp Text` `OFF` (`X_F2L`) vs. `ON` (`X_ID` 1:1 limited-range repack) on your phone's H.264 encoder.
+* **Hold Steering-Wheel `Voice` (~1.2 s) Quick-Return:** Press `OPTION` (or open BMW Vehicle Info), then hold steering-wheel **Voice** for ~1.5 s and confirm parked Android Auto pops back onto the screen without unwanted BMW SVS prompts.
+* **Wireless Dongle `KL30G` Standby (`wireless.on`):** With **Autoconnect** ON and your phone out of Bluetooth range, unlock the car (waking `KL30G` USB), wait ~60 s, then enter with your phone and verify automatic connection within ~12–25 s without a physical USB unplug.
+* **`Now Playing` Metadata:** Play, skip, and pause tracks (including accented/UTF-8 titles) and press `OPTION` to confirm `Now Playing: Artist - Title` updates cleanly on the status line.
+* **`Split Screen (Beta)` (`split.on`):** With BMW's native right-hand Split Screen enabled in iDrive, switch **Settings → Split Screen (Beta) → ON** and reconnect to test whether your `HmiMain` build's `cid 256` layer leaves the left `800×480` pane transparent over Carmine Layer 1 (`L1WP=0, L1WS=800`). If `cid 256` covers the left pane, switch **Split Screen (Beta) → OFF** and reconnect to return immediately to full `1280×480`.
+
+---
+
 ## Optional USB Flags (`.on` / `.off`) & Expert `.txt` Overrides
 
 You can pre-seed switches on the root of the install USB stick (case-insensitive on FAT32):
