@@ -1,44 +1,82 @@
-# AAPlugin: Android Auto for BMW CIC HIGH
+# AAPlugin: Android Auto for BMW CIC HIGH (UK E9x / E92 M3 Edition)
 
-Native plugin that runs **wired Android Auto** on the screen of a BMW with a **CIC HIGH**
-head unit (SH4, QNX 6.3.2). No extra hardware, no screen replacement: it uses the CIC's own
-video DSP (TI DM642) to decode the picture, the car's audio path, the iDrive controller and
-the steering-wheel buttons.
+[![CI](https://github.com/mjoliver/bmw-cic-androidauto/actions/workflows/ci.yml/badge.svg)](https://github.com/mjoliver/bmw-cic-androidauto/actions/workflows/ci.yml)
 
-> [Versión en español](README.es.md)
+Native software plugin that runs **wired and wireless-dongle Android Auto** directly on a BMW **CIC HIGH** head unit (`1280×480` 8.8" widescreen, 600 MHz Renesas SH-4A, QNX 6.3.2). No MMI box, no dashboard teardown, and no analogue AUX noise: video is decoded on the CIC's own TI DM642 DSP straight to Carmine hardware Layer 1, and 48 kHz PCM audio plays natively over the digital **MOST fibre-optic ring** into HiFi, Harman/Kardon Logic7 (`S677A`), or Individual Audio (`S752A`) amplifiers.
 
-## What you get
+This fork builds on [josemalm32/bmw-cic-androidauto](https://github.com/josemalm32/bmw-cic-androidauto) (`v1.1.3`) with targeted performance optimisations, protocol/DSP bug fixes, and quality-of-life features tailored for **UK-spec (Right-Hand Drive) BMW E9x / E92 M3** — including **CCC → CIC HIGH retrofits**.
 
-| | |
+---
+
+## What's New in This Fork
+
+* **UK RHD & CCC → CIC Retrofit Ready:**
+  * `rhd.on` switch for **UK Right-Hand Drive** driver layout (status bar/navigation docked on the right nearest the driver).
+  * **Voice Mix (`nosvs.on` / Settings toggle):** Mixes Google Maps & Assistant voice directly into the `dra300` music DSP (`0x80` / `DEC2`) with smooth **`-9 dB` music ducking** and a **12-tap Hamming-sinc `16 → 48 kHz` FIR upsampler** — essential for CCC → CIC retrofits without the `0017` SVS Voice Control FSC while keeping OEM roof-microphone (`0x2E`) capture active.
+  * **Audiophile MOST Resampler & Volume Boost:** 129-phase, **16-tap Blackman windowed-sinc** polyphase clock-drift resampler (eliminates single-sample drop/insert ticks on Logic7 / Individual Audio amps) plus selectable **`+4.5 dB` / `+9 dB` Volume Boost** to match FM/CD loudness.
+* **Wireless Dongle Support (`AAWireless NEXUS` / `wireless.on`):**
+  * Gentle `12 s → 25 s` `KL30G` wake-on-unlock standby backoff so permanently plugged wireless dongles never hit the wired *"waiting for unplug"* lockout when you unlock the car before your phone is in range, plus immediate ~10 s mid-drive USB drop recovery.
+* **BMW Rain/Light Sensor Automatic Night Mode (`carnight.on`):**
+  * Hooks `CPxyVehicle::CDayNight_ChangeOver` (direct verified property read on E9x `C1A` + universal SH-4 shape-verified listener on `C16A`/`C13`/`C10`) so Android Auto switches **Day ↔ Night** automatically with your xenons/tunnels and starts directly in Night theme after dark with zero white flash.
+* **In-Car iDrive `Settings` Menu, `Now Playing` & Quick-Return:**
+  * Configure **Night Mode**, **Volume Boost**, **30 FPS Lock**, **Split Screen (Beta)**, **Voice Mix**, **Sharp Text**, and **Wireless Mode** directly from the iDrive controller in 8 languages — and **future USB updates preserve your in-car choices**.
+  * Live **`Now Playing: Artist - Title`** metadata (`MediaPlaybackStatusService`) on the plugin status line.
+  * Press **`OPTION`** to hide Android Auto and check M3 Oil Level / TPMS / M Drive while audio & decoding keep running; **hold Steering-Wheel `Voice` (PTT) for ~1.2 s** to pop Android Auto straight back onto the screen.
+* **Faster SH-4A TLS / Video Pipeline & `30 FPS Lock`:**
+  * Hand-written **SH-4A assembly AES-GCM** decrypt kernel (`aa_gcm_sh4.s`, runtime self-tested against mbedTLS) + direct TLS 1.2 RX (~5× faster TLS decryption, saving ~4 ms CPU per 720p frame).
+  * Zero-`memmove` lazy RX cursor, zero-copy `/cicaa_live` shared-ring H.264 NAL assembly, zero-copy `video_data2` SEI+IDR packetizer (`-512 KB` BSS), and non-blocking async ring logging in `libcicaa.so`.
+  * **`fps30.on` (30.0 Hz 1:1 pacing)** to eliminate 25-vs-30 Hz frame-drop cadence judder on 30 Hz phone encoders (plus dynamic 60 fps negotiation on `800×480` SD when `maxfps.txt > 30`), and 32-MB-row (`512`-line → `480` crop) decoding to eliminate bottom-edge scroll block noise.
+* **CarPlay Coexistence & Sanitizer-Verified CI:**
+  * Cleanly shares vtable key hooks and checks `/cpl_live` so `AAPlugin` and `bmw-cic-mmi` (Apple CarPlay) can coexist on the same CIC without rebooting.
+  * Fixes `aadsp` `dspipc_destroy` handle leak, 64-bit `PING_REQUEST` timestamp echo, multi-byte `AV_START` session IDs, stuck `speech_want` on refused voice routes, 2009 `0947B`/`0920E` camera guard & MOST connector selection, and unknown-DSP `AADUMP/dvd_dm642.bin` auto-dump. Every push runs 30 host C/C++/shell test suites + C64x `rgbout` PCI/QDMA simulation under GCC/G++ **ASan + UBSan**.
+
+---
+
+## What You Get
+
+| Feature | Details |
 |---|---|
-| **Video** | H.264 decoded on the CIC's DSP by our own decoder, straight to the display layer. **720p** on every supported DSP image, 25 fps with flow control. |
-| **Audio** | AA music, navigation and assistant through the car speakers. Choose **AA Audio** (music over USB, on the CIC's music DSP) or **BT Audio** (music over the car's Bluetooth). |
-| **Microphone** | Car microphone streamed to the phone: Google Assistant, voice search, replies. |
-| **iDrive** | Rotary, push, 4 directions, BACK. **MENU** → AA Home, **NAV** → Maps, **MEDIA** → media, **TEL** → phone, **OPTION** → plugin page (AA keeps running). |
-| **Steering wheel** | Voice button starts the Assistant; skip keys and F-series scroll wheel change tracks. |
-| **Reverse / PDC** | AA steps aside for the camera and PDC view and comes back by itself. |
-| **GPS** | The CIC's dead-reckoning position is sent to the phone (tunnels, parking garages). |
-| **Autoconnect** | Optional: AA starts by itself when the phone is plugged in. |
-| **Language** | The plugin page follows the CIC language (EN, ES, DE, FR, IT, NL, PT, PL). |
-| **Recovery** | Broken sessions reconnect by themselves; USB and DSP hangs are recovered without a CIC restart. |
+| **Video** | 720p H.264 decoded on the CIC's TI DM642 DSP straight to Carmine L1 (`1280×480` full widescreen, or opt-in `800×480` Split Screen Beta), 25 fps or 1:1 **30 fps** with backlog flow control. |
+| **Audio** | Digital 48 kHz stereo over the CIC `dra300` music DSP (**AA Audio** → MOST fibre optic) or **BT Audio** (Combox A2DP), with 16-tap Blackman sinc resampling and optional `+4.5` / `+9 dB` boost. |
+| **Microphone & Voice** | OEM roof microphone (`0x2E`) for Google Assistant & voice search; prompts via native nav voice (`0x58`) or **Voice Mix** (`nosvs.on`) with `-9 dB` music ducking. |
+| **iDrive Controls** | Rotary, push, 4-way tilt, `BACK`. `MENU` → AA Home, `NAV` → Maps, `CD/MEDIA` → Music, `TEL` → Phone, `OPTION` → Plugin page (AA stays warm in background). |
+| **Steering Wheel** | Short press `Voice` → Google Assistant; **hold `Voice` (~1.2 s)** while AA is hidden → instant return to AA; MFL Next/Prev track buttons (and F-series scroll wheel) control media. |
+| **Day / Night** | Automatic BMW rain/light sensor + xenon switching (`Car Sensor`), `Always Night`, `Always Day`, or `Auto (Phone)` sunset calculation. |
+| **Reverse / PDC** | Automatically yields the screen to BMW PDC / reverse camera and restores Android Auto when clear. |
+| **GPS** | Forwards CIC dead-reckoning GPS (`vehicle.location`, wheel-speed + gyro assisted for tunnels & car parks) to the phone. |
+| **Recovery** | Automatic reconnect on transient drops, fast ~10 s active-session USB reset, and PCI-safe `io-usb` / DM642 DSP hang recovery without restarting the CIC. |
 
-Phone calls go through the car's Bluetooth (HFP), as usual.
+Phone calls use the car's factory Bluetooth (HFP) as usual.
+
+---
+
+## Recommended UK E92 M3 (CCC → CIC HIGH Retrofit) Setup
+
+* **Wireless Adapter:** **AAWireless NEXUS** (or wired USB-C data cable) plugged into the CIC USB port. *(Note: on CCC → CIC retrofits with a single USB cable wired to the rear beige/curry 4-pin HSD update socket on the CIC, use that glovebox port for both installing and running the dongle.)*
+* **Install Stick:** 16–32 GB **FAT32** USB 2.0 flash drive (e.g. KIOXIA TransMemory U202 32 GB).
+* **Recommended Initial Flags on the USB Stick Root:**
+  * `rhd.on` — UK Right-Hand Drive layout
+  * `carnight.on` — BMW rain/light sensor & xenon automatic night mode
+  * `wireless.on` — AAWireless `KL30G` standby mode
+  * `fps30.on` — 1:1 30.0 fps lock for modern 30 Hz phone encoders (e.g. Pixel)
+  * *(Optional)* `nosvs.on` — enable if your retrofit lacks the `0017` SVS Voice Control FSC (can also be toggled anytime in-car under **Settings → Voice Mix**).
+* **CIC Coding Requirement:** `HU_CIC` → `REMOTE_HMI` must be `aktiv` (checked automatically and reported in `AASETTINGS.TXT` on your USB stick after install; code via NCS Expert or BimmerCode if `nicht_aktiv`).
+
+---
 
 ## Compatibility
 
-**CIC HIGH only.** NBT, NBT EVO, CIC MID and CCC are not supported.
+**CIC HIGH only.** NBT, NBT EVO, CIC MID (6.5" Business Navigation), and CCC are not supported.
 
-The plugin needs two things to match your car: the **HmiMain build** (the CIC's HMI
-software) and the **DSP image**. The installer checks both and touches nothing if they are
-unknown. Both are written to `AAINSTALL.TXT` and `AASETTINGS.TXT` on the install stick.
+The installer verifies both your **HmiMain build** and **DM642 DSP image** before making any changes and writes a full report to `AAINSTALL.TXT` and `AASETTINGS.TXT`.
 
-Legend: ✅ confirmed in a car with Android Auto · 🟢 supported, waiting for a first AA report · 🧪 experimental
+Legend: ✅ confirmed in a car · 🟢 supported profile, awaiting car report · 🧪 experimental
 
-### HmiMain builds
+### HmiMain Builds
 
 | HmiMain build | CIC software | Confirmed in | Status |
 |---|---|---|---|
-| B1107-501-1123L Build 32 (9283417A) | C1A | E81, E82, E90, E91, E92 (incl. Japan), E93 | ✅ |
+| B1107-501-1123L Build 32 (9283417A) | C1A | E81, E82, E90, E91, E92 (incl. UK & Japan), E93 | ✅ |
 | B1107-501-1121A Build 11 | C1A | E60, E61, E70, E71 | ✅ |
 | B1107-501-1123S Build 46 (Rev 76617) | C1A | F07, F25, F30 | ✅ |
 | B1107-501-1123B Build 14 | C1A | F10, F11 | ✅ |
@@ -60,10 +98,7 @@ Legend: ✅ confirmed in a car with Android Auto · 🟢 supported, waiting for 
 | L5 B1203-490-1207A Build 77 | Rolls-Royce China | | 🟢 |
 | B0909-500-0920E Build 84 | 2009 | | 🧪 |
 
-Your build is not listed? Open a **New HmiMain / DSP support** issue: the installer can copy
-what is needed to the stick (see [Adding support for your car](#adding-support-for-your-car)).
-
-### DSP images
+### DSP Images
 
 | DSP image (bytes) | Found on | Video | Status |
 |---|---|---|---|
@@ -73,144 +108,148 @@ what is needed to the stick (see [Adding support for your car](#adding-support-f
 | 2362232 | 1023B | 720p | 🟢 |
 | 2026684 | C10 0947B, 0920E | 720p | ✅ |
 
-The original DSP image in flash is never modified: the patched copy is built **in the car**
-from your own image and swapped in RAM only. Every CIC restart starts from the original.
+The stock DSP image in flash is **never** modified: the patched copy is built on `/mnt/hbdebug/aap/` from your car's own image and overlaid in RAM via `pathmgr_symlink`. Every CIC reboot starts from stock BMW firmware.
 
-## Installation
+---
 
-1. Download `AAPlugin-<version>.zip` from [Releases](../../releases).
-2. Extract it to the **root** of a FAT32 USB stick (`copie_scr.sh`, `AAP/`, `AAHU.CRT`, `AAHU.KEY`).
-3. Start the car and wait until the CIC has **fully started**.
-4. Plug in the stick. The CIC shows the installer's progress on screen.
-5. Leave the stick in until the CIC **restarts by itself** (only when something changed).
-6. Unplug the stick and plug in your phone.
+## Installation, Updating & Uninstalling
 
-The installer only copies what changed, keeps a backup of everything it replaces and
-restores it if anything goes wrong. It writes its report to `AAINSTALL.TXT` and the
-settings it found to `AASETTINGS.TXT`.
+1. Copy the contents of `out/usb/` (or an `AAPlugin-<version>.zip` build) plus your head-unit PEM certificate (`AAHU.CRT` and `AAHU.KEY`) to the **root** of a FAT32 USB stick.
+2. Turn the car/CIC on and wait ~60 seconds until navigation has **fully booted**.
+3. Plug the USB stick into the **glovebox** CIC USB port. An on-screen progress banner appears (~20–30 s).
+4. Leave the stick plugged in until the CIC **restarts by itself** (it only restarts when binaries or plugin descriptors changed).
+5. Unplug the stick and plug in your wireless dongle or phone.
 
-**Requirement:** the CIC coding `REMOTE_HMI` must be `aktiv`, otherwise the CIC does not
-list plugins in the Multimedia menu.
+* **Updating:** Repeat with a newer build. **In-car Settings toggles are automatically preserved across updates** (unless you explicitly place a `<name>.off` or `default` file on the stick).
+* **Uninstalling:** Copy `copie_scr.sh` from `out/uninstall_usb/` (or `AAPlugin-Uninstaller-<version>.zip`) onto an otherwise empty FAT32 USB stick and plug it into the booted CIC. It backs up logs to `AALOGS/`, removes the 6 KB flash shim and `/mnt/hbdebug/aap/`, and reboots 100% back to stock (`AAUNINSTALL.TXT`).
 
-**To update:** do the same with the new version.
-
-**To uninstall:** extract `AAPlugin-Uninstaller-<version>.zip` to an otherwise empty FAT32
-stick and plug it in once the CIC has fully started. It copies the plugin logs to the stick,
-removes the plugin from the flash and the HDD (with its settings and certificate) and
-restarts the CIC. Nothing else on the CIC is touched. Report: `AAUNINSTALL.TXT`.
-
-What is installed:
-
-| Where | What |
+| Location on CIC | Installed Files |
 |---|---|
-| Flash `/mnt/EFS_RO/Hmi/data/ro/Plugins/AAP/` | `AAPlugin.so` (6 KB loader), `AAPlugin.xml`, `AAPlugin.manifest` |
-| HDD `/mnt/hbdebug/aap/` | `libaahmi.so`, `libcicaa.so`, `cicaalive`, `aadsp`, `dspload`, certificate, patched DSP image, settings |
+| Flash `/mnt/EFS_RO/Hmi/data/ro/Plugins/AAP/` | `AAPlugin.so` (~7.8 KB loader shim), `AAPlugin.xml`, `AAPlugin.manifest` |
+| HDD `/mnt/hbdebug/aap/` | `libaahmi.so`, `libcicaa.so`, `cicaalive`, `aadsp`, `dspload`, `texts.bin`, certificate, RAM-patched DSP copy, settings |
 
-## Using it
+---
 
-**Multimedia → Android Auto** opens the plugin page:
+## Using It & In-Car Settings
 
-* **Connect / Disconnect**: start or stop Android Auto. AA comes up a few seconds after the
-  phone is plugged in.
-* **AA Audio / BT Audio**: music over USB through the CIC's music DSP, or over Bluetooth.
-* **Autoconnect**: AA starts by itself once the CIC has finished loading and the phone is
-  plugged in.
-* **Logs**: off by default. With logs on, files are kept on the CIC and moved to the stick
-  (`AALOGS/1`, `AALOGS/2`, …) the next time the install stick is plugged in.
+Open **CD/Multimedia → External Devices** (or **ConnectedDrive**) **→ Android Auto**:
 
-Leaving AA (MENU, a car button, the AA exit icon) only hides the picture: the session keeps
-running and comes back at once.
+* **Connect / Disconnect**: Start or cleanly end (`ByeByeRequest`) an Android Auto session. While connected, the status line displays **`Now Playing: Artist - Title`** during music playback.
+* **Settings**: Opens the in-car configuration submenu (see below) — no USB stick needed.
+* **AA Audio**: Checked = digital USB PCM through the CIC `dra300` music DSP; unchecked = Bluetooth audio.
+* **Logging**: Off by default. When enabled, async ring logs are written to `/mnt/hbdebug/aap/logs/` and moved to `AALOGS/<n>/` the next time an install/uninstall USB stick is inserted.
+* **Autoconnect**: Automatically launches Android Auto once the CIC finishes booting and a phone or paired wireless dongle is ready.
 
-## Settings (optional)
+### In-Car `Settings` Submenu
 
-Put the file in the root of the install stick: the installer copies it to the CIC (no
-restart, used from the next AA start). Remove the file from the stick, or write `default`
-as its first word, to go back to the built-in value.
+Settings that require an Android Auto service-discovery or audio-writer restart display **`Reconnect to apply`** on the main status line rather than dropping your active navigation mid-drive:
+
+| Setting | Options | Applies |
+|---|---|---|
+| **Night Mode** | `Car Sensor` → `Always Night` → `Always Day` → `Auto (Phone)` | **Live** across `Car Sensor` / `Always Night` / `Always Day`; next Connect when crossing `Auto (Phone)` |
+| **Volume Boost** | `Off` → `+4.5 dB` → `+9 dB` | Next Connect |
+| **30 FPS Lock** | `ON` (30.0 fps) / `OFF` (25 fps) | Next Connect |
+| **Split Screen (Beta)** | `OFF` (`1280×480` full) / `ON` (`800×480` left pane beside BMW right Split Screen) | Next Connect |
+| **Voice Mix** | `OFF` (OEM `0x58` nav voice) / `ON` (`dra300` voice mix + `-9 dB` ducking) | Latched per session (next Connect) |
+| **Sharp Text** | `OFF` / `ON` (lossless 1:1 `X_ID` limited-range YCbCr repack if text halos appear) | Next Connect |
+| **Wireless Mode** | `ON` (wireless dongle `KL30G` standby) / `OFF` (wired phone) | Immediate |
+
+---
+
+## Optional USB Flags (`.on` / `.off`) & Expert `.txt` Overrides
+
+You can pre-seed switches on the root of the install USB stick (case-insensitive on FAT32):
+
+* `<name>.on` on stick → enables the switch on the CIC.
+* `<name>.off` on stick → disables the switch on the CIC.
+* Neither on stick → **preserves** whatever you selected in the in-car **Settings** menu.
+
+| Switch Flag | Effect |
+|---|---|
+| `rhd.on` / `rhd.off` | Right-Hand Drive layout (UK / JDM / AU). |
+| `carnight.on` / `carnight.off` | BMW rain/light sensor + xenon automatic Day/Night switching. |
+| `wireless.on` / `wireless.off` | Wireless dongle `KL30G` standby mode (prevents unplug-wait lockout). |
+| `fps30.on` / `fps30.off` | 30.0 fps 1:1 frame pacing (default when off: 25 fps). |
+| `nosvs.on` / `nosvs.off` | Mix navigation & Assistant voice into `dra300` music with `-9 dB` ducking. |
+| `boost.on` / `boost.off` | `+4.5 dB` `dra300` digital volume boost. |
+| `limrange.on` / `limrange.off` | 1:1 limited-range YUV repack (**Sharp Text**). |
+| `split.on` / `split.off` | `800×480` left-pane Split Screen (Beta). |
+
+Expert `.txt` overrides on the USB stick root (write `default` as the first word to reset):
 
 | File | Content | Default |
 |---|---|---|
-| `maxfps.txt` | video pace in fps (`0` = no pacing) | `25` |
-| `keymap.txt` | lines `cic_key android_key` | built-in map |
-| `video.txt` | `margin_w margin_h [dpi]` asked from the phone | built-in |
-| `driver.txt` | `right` for right-hand drive | `left` |
-| `gps.txt` | `off`: the phone uses its own GPS | on |
-| `connector.txt` | MOST connector id for the menu entry (`0` or `124`) | detected |
+| `daynight.txt` | `car`, `night`, `day`, or `auto` (`default` resets; preserved on reinstall if absent) | `car` if `carnight.on`, else `auto` |
+| `boost.txt` | `1`..`12` dB gain on `dra300` (`default` resets; preserved on reinstall if absent) | `off` (`+4.5 dB` if `boost.on`) |
+| `maxfps.txt` | `5`..`60` fps, or `0` uncapped (on `800×480` SD, `> 30` or `0` negotiates 60 fps AA video) | `30` if `fps30.on`, else `25` |
+| `driver.txt` | `right` or `left` (overrides `rhd.on`) | `right` if `rhd.on`, else `left` |
+| `gps.txt` | `off` to use the phone's own GPS instead of CIC dead-reckoning | `on` |
+| `keymap.txt` | lines of `cic_key android_key` | built-in map |
+| `video.txt` | `margin_w margin_h [dpi] [topleft]` | built-in |
+| `vlead_ms.txt` | `20`..`2000` ms DSP video clock lead | built-in |
+| `dra300_ms.txt` / `dra300_packs.txt` | `dra300` ring target latency (ms) / burst packs | built-in |
+| `connector.txt` | MOST connector ID override (`0`, `124`, or `137`) | auto-detected |
 
-## Reporting a problem
+---
 
-Use the issue templates: they ask for exactly what is needed.
+## Building from Source
 
-1. Turn **Logs** on in the plugin page and reproduce the problem.
-2. Plug in the install stick: logs are moved to `AALOGS/`.
-3. Attach `AAINSTALL.TXT`, `AASETTINGS.TXT` and the newest `AALOGS/<n>` folder (zip them).
-
-## Adding support for your car
-
-If the installer says the HmiMain build or DSP image is unknown:
-
-* **DSP image:** the installer copies your image to `AADUMP/` on the stick by itself.
-* **HmiMain:** create an empty file `AAP/dumpflash` on the stick; the installer copies the
-  CIC flash to `AADUMP/fs0.img` (takes a few minutes, progress on screen). Remove the file
-  afterwards.
-
-Open a **New HmiMain / DSP support** issue and share the `AADUMP` files (cloud link).
-Developers: `tools/hmi_profile.py` builds a profile from that dump; see
-[docs/ARQUITECTURA.md](docs/ARQUITECTURA.md).
-
-## Building
-
-Needs **QNX Momentics 6.3.x** (SDK + GPL components with the SH target, own license, not
-distributed here) and Python 3.8+. mbed TLS 3.6.7 is a submodule.
+Requires:
+1. **QNX Momentics 6.3.0 SP3** SH-4 toolchain (`ntosh-gcc-3.3.5`, `ntosh-g++-3.3.5`, `ntosh-as`, `ntosh-ld`, `ntosh-strip`).
+2. **TI C6000 Code Generation Tools 7.4.24** (`cl6x`) to build the 5 DM642 `c64avc` H.264 DSP blobs.
+3. **Git for Windows** (provides `bash.exe` on Windows for `src/c64avc/scripts/dsp_build.sh`) and **Python 3.8+**.
+4. **mbed TLS 3.6.7** (`third_party/mbedtls` submodule).
 
 ```bash
-git clone --recursive https://github.com/josemalm32/bmw-cic-androidauto.git
+git clone --recursive https://github.com/mjoliver/bmw-cic-androidauto.git
 cd bmw-cic-androidauto
 python tools/build.py
 ```
 
-| Variable | Default |
+| Environment Variable | Default |
 |---|---|
 | `QNX_HOST` | `C:/QNX630/host/win32/x86` |
 | `QNX_TARGET` | `C:/QNX630/target/qnx6` |
+| `C6X_ROOT` | `C:/c6000_7.4.24` (also checks `~/Downloads/c6000_7.4.24`) |
 | `MBEDTLS_DIR` | `third_party/mbedtls` |
 
-Output: `out/usb/` (stick content) and `out/AAPlugin-<version>.zip`. A head-unit
-certificate in `certs/` (`*.crt` + `*.key`, git-ignored) is added to the stick as
-`AAHU.CRT` / `AAHU.KEY`. `python tools/build_uninstaller.py` (after a build) makes
-`out/AAPlugin-Uninstaller-<version>.zip`.
-The car's libraries are not needed: link stubs are generated from `tools/`.
+* Place your private Android Auto head-unit certificate and key (`*.crt` + `*.key`, PEM, git-ignored) inside `certs/` before running `tools/build.py`; they are automatically staged into `out/usb/AAHU.CRT` and `out/usb/AAHU.KEY`.
+* Run `python tools/build_uninstaller.py` after a build to package `out/AAPlugin-Uninstaller-<version>.zip`.
+* Host unit & integration suites (`tools/test_*.py`, `tools/check_pipeline.py`, and `tools/c64avc_host/test_rgbout.c`) run automatically on Linux under GCC/G++ `-fsanitize=address,undefined` via [`.github/workflows/ci.yml`](.github/workflows/ci.yml).
 
-## Layout
+---
 
+## Repository Layout
+
+```text
+src/plugin/        HMI plugin: NOR-flash loader shim (loader.cpp) + libaahmi.so (UI, Settings, keys, L1 display, RLS night mode, audio routing, profiles)
+src/libcicaa/      Android Auto protocol: USB/AOA, TLS 1.2 + SH-4A asm AES-GCM, channels, Now Playing metadata, in-ring video assembly
+src/cicaalive/     DM642 DSP video feeder & Carmine L1 window/vsync coordination
+src/c64avc/        Custom TI DM642 C64x H.264 decoder (CAVLC + CABAC + QDMA NV12->UYVY422 strip delta)
+src/aadsp/         dra300 MOST digital audio streamer, 16-tap Blackman sinc resampler, 12-tap FIR voice mixer & ducking
+src/dspload/       RAM-only DM642 DSP image patcher, symlink overlay & recovery reboot
+installer/         Atomic USB installer (copie_scr.plain.sh) and uninstaller (uninstall_scr.plain.sh)
+tools/             Cross-build script, SH-4 emulator, profile generator, and 30+ host test suites
 ```
-src/plugin/        HMI plugin: flash loader (loader.cpp) + libaahmi.so (UI, keys, display, audio routing, profiles)
-src/libcicaa/      Android Auto protocol: USB/AOA, TLS, channels
-src/cicaalive/     feeds the DSP: video pacing, L1 display, AAC clock
-src/c64avc/        H.264 decoder for the DM642 (CAVLC + CABAC)
-src/aadsp/         AA Audio on the CIC's music DSP
-src/dspload/       DSP image patch, link and reboot
-installer/         installer and uninstaller scripts
-tools/             build, profile generator, tests
-docs/              internals (Spanish)
-```
 
-## Credits
+---
 
-* [bmw-cic-mmi](https://github.com/wdijahah/bmw-cic-mmi) (CarPlay port): DSP decoder base,
-  L1 display route, camera guard, iDrive and scroll-wheel keys, USB recovery, HmiMain
-  profiles and DSP images.
-* Everyone who contributed code, translations, profiles, logs and car tests: see the
-  release notes.
+## Adding Support for an Unlisted CIC Build
 
-## License
+If the installer reports an unknown `HmiMain` build or DSP image:
+* **DSP image:** automatically copied to `AADUMP/dvd_dm642.bin` on the USB stick.
+* **HmiMain:** create an empty `AAP/dumpflash` file on the stick; the installer dumps the CIC flash to `AADUMP/fs0.img` with on-screen progress (remove `AAP/dumpflash` afterwards). `tools/hmi_profile.py` generates a profile from that dump.
 
-[PolyForm Noncommercial 1.0.0](LICENSE.md): free to use, study, modify and share for any
-**noncommercial** purpose. Selling it, selling it pre-installed, or including it in a paid
-product or service requires written permission from
-[josemalm32](https://github.com/josemalm32). See [NOTICE.md](NOTICE.md) (includes mbed TLS,
-Apache-2.0).
+---
+
+## Credits & License
+
+* **[josemalm32/bmw-cic-androidauto](https://github.com/josemalm32/bmw-cic-androidauto)**: Original AAPlugin author and architecture.
+* **[wdijahah/bmw-cic-mmi](https://github.com/wdijahah/bmw-cic-mmi)** (CarPlay port): Custom DM642 `c64avc` decoder foundation, Carmine L1 display route, camera guard, iDrive/roller key scanners, `dra300` sinc resampler, USB recovery, HmiMain profiles, and DSP mappings.
+* Community contributors, translators, and in-car testers across both projects.
+
+Licensed under **[PolyForm Noncommercial 1.0.0](LICENSE.md)**: free to use, study, modify, and share for any **noncommercial** purpose. Commercial use, selling pre-installed units/sticks, or bundling into a paid product or service requires written permission from [josemalm32](https://github.com/josemalm32). See [NOTICE.md](NOTICE.md) (includes mbed TLS under Apache-2.0).
 
 ## Disclaimer
 
-Not affiliated with BMW or Google. It installs a plugin in the CIC flash and uses internal
-CIC functions. Use at your own risk and never operate the screen while driving.
+Not affiliated with or endorsed by BMW AG or Google LLC. This software loads a small plugin shim into CIC flash and invokes internal head-unit interfaces. Use entirely at your own risk and never interact with settings or screens while driving.
