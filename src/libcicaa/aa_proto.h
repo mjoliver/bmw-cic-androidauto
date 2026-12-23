@@ -123,7 +123,7 @@ static int pb_string(const unsigned char *b, size_t n, unsigned f, char *out, si
                 size_t i, w = 0, len = (size_t)x;
                 for (i = 0; i < len && w + 1 < cap; ++i) {
                     unsigned char c = b[o + i];
-                    if (c < 0x20u || c == 0x7fu) {
+                    if (c <= 0x20u || c == 0x7fu) {
                         if (w && out[w - 1] != ' ') out[w++] = ' ';
                     } else out[w++] = (char)c;
                 }
