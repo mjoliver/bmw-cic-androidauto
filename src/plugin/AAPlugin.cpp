@@ -323,7 +323,6 @@ static volatile long g_focus_left_ms = 0;
 static volatile int g_cam_took_aa = 0;
 static void key_dispatch(int focus, const unsigned* values, unsigned valid) {
     if (!focus) {
-        page_open_confirm("AA page open: confirmed by key");
         /* First key on the (empty) AA page after a focus loss: bring the picture back
            instead of sending the key to the phone (fallback for the focus path below). */
         if (g_focus_left && !g_live_user && g_aa_polling) { g_live_user = 1; g_focus_left = 0; alog("key -> resume AA display"); return; }
@@ -350,7 +349,7 @@ static void key_dispatch(int focus, const unsigned* values, unsigned valid) {
        OPTION overlay closed...): resume the display by itself, the session never stopped. */
     if (g_focus_left && g_aa_polling) { g_focus_left = 0; g_live_user = 1; alog("focus back -> resume AA display"); }
 }
-static bool onKeys(void*, const KeyMap& map) { key_sample(0, &map); return false; }
+static bool onKeys(void*, const KeyMap& map) { page_open_confirm("AA page open: confirmed by key"); key_sample(0, &map); return false; }
 static bool onFocus(void*, const KeyMap& map) { key_sample(1, &map); return false; }
 /* Visibility of the AA page (component AA_SCREEN, event 11, parameter 23 = bool visible), as the CarPlay port
  * (its page 410): emitted by CAbstractContainer::onContainerVisible, also when B1107 withholds the focus event.
@@ -1389,8 +1388,18 @@ static void dspaux_start(const char* mode) {
 }
 static volatile int g_dsess_reclaim = 0;   /* aux_thread: AA picture back -> take the speakers again */
 static volatile int g_keys_want_restore = 0;
+static volatile unsigned long g_quick_hold_ms = 0;
+static volatile int g_quick_hold_fired = 0, g_quick_resume_want = 0;
+static bool connect_aa(bmw::PluginApp*, int);
 static void keys_restore();
 static void dsess_apply() {
+    if (g_quick_resume_want) {
+        g_quick_resume_want = 0;
+        if (g_app && g_aa_polling && !g_live_disp && !g_cam_view) {
+            alog("quick-hold (1.2 s): resuming parked AA");
+            connect_aa(g_app, 0);
+        }
+    }
     if (g_keys_want_restore) {
         g_keys_want_restore = 0;
         if (!g_aa_polling) { keys_restore(); alog("keys restored at session end"); }
@@ -1504,16 +1513,7 @@ static void auto_end(int shown) {
     ++g_auto_ended;
 }
 static bool connect_aa(bmw::PluginApp*, int);
-static volatile unsigned long g_quick_hold_ms = 0;
-static volatile int g_quick_hold_fired = 0, g_quick_resume_want = 0;
 static void aux_tick() {
-    if (g_quick_resume_want) {
-        g_quick_resume_want = 0;
-        if (g_app && g_aa_polling && !g_live_disp && !g_cam_view) {
-            alog("quick-hold (1.2 s): resuming parked AA");
-            connect_aa(g_app, 0);
-        }
-    }
     if (g_manual_go) {
         g_manual_go = 0;
         if (g_app && connect_ready()) { alog("manual Connect: CIC ready, starting"); connect_aa(g_app, 0); }

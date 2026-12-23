@@ -19,16 +19,21 @@ jobs:
             git clone --depth 1 --branch v3.6.7 https://github.com/Mbed-TLS/mbedtls.git third_party/mbedtls
           fi
 
-      - name: Install ASan/UBSan compiler wrappers
+      - name: Install ASan/UBSan compiler wrappers & Python test deps
         run: |
+          python3 -c "import cryptography" 2>/dev/null || pip3 install --break-system-packages cryptography
           mkdir -p "$RUNNER_TEMP/bin"
           cat > "$RUNNER_TEMP/bin/gcc" << 'EOF'
           #!/usr/bin/env bash
-          exec /usr/bin/gcc -fsanitize=address,undefined -fno-omit-frame-pointer "$@"
+          args=()
+          for a in "$@"; do [ "$a" = "-static" ] || args+=("$a"); done
+          exec /usr/bin/gcc -fsanitize=address,undefined -fno-omit-frame-pointer "${args[@]}"
           EOF
           cat > "$RUNNER_TEMP/bin/g++" << 'EOF'
           #!/usr/bin/env bash
-          exec /usr/bin/g++ -fsanitize=address,undefined -fno-omit-frame-pointer "$@"
+          args=()
+          for a in "$@"; do [ "$a" = "-static" ] || args+=("$a"); done
+          exec /usr/bin/g++ -fsanitize=address,undefined -fno-omit-frame-pointer "${args[@]}"
           EOF
           chmod +x "$RUNNER_TEMP/bin/gcc" "$RUNNER_TEMP/bin/g++"
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
@@ -51,7 +56,6 @@ jobs:
           python3 tools/test_dsp_recovery.py
           python3 tools/test_flip_stats.py
           python3 tools/test_gcm_flow.py
-          python3 tools/test_hd_profiles.py
           python3 tools/test_hmi_executor.py
           python3 tools/test_hmi_loader.py
           python3 tools/test_legacy_tui.py

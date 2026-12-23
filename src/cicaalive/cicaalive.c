@@ -432,27 +432,14 @@ static int video_pad(uint32_t rem)
     lg("PAD -> %u", (unsigned)g_vpos);
     return 0;
 }
-static int video_data2(const unsigned char *p1, uint32_t n1, const unsigned char *p2, uint32_t n2)
-{
-    uint32_t total = n1 + n2, rem = (0u - g_vpos) & (VBUF_RING - 1);
-    if (rem && total > rem && video_pad(rem)) return -1;
-    while (n1 || n2) {
-        uint32_t room = DATA_MAX - pk.dlen, c1, c2;
-        if (!room || pk.n >= ENT_MAX) { if (pkt_flush()) return -1; continue; }
-        c1 = n1 < room ? n1 : room;
-        c2 = n2 < (room - c1) ? n2 : (room - c1);
-        if (c1) { memcpy(P() + 8 + pk.dlen, p1, c1); p1 += c1; n1 -= c1; }
-        if (c2) { memcpy(P() + 8 + pk.dlen + c1, p2, c2); p2 += c2; n2 -= c2; }
-        if (ent(pk.dlen, c1 + c2)) return -1;
-        pk.dlen += c1 + c2;
-    }
-    g_vpos += total;
-    rem = (0u - g_vpos) & (VBUF_RING - 1);
-    return rem < VBUF_GUARD ? video_pad(rem) : 0;
-}
 static int video_data(const unsigned char *s, uint32_t len)
 {
-    return video_data2(0, 0, s, len);
+    uint32_t rem = (0u - g_vpos) & (VBUF_RING - 1);
+    if (rem && len > rem && video_pad(rem)) return -1;
+    if (data(s, len)) return -1;
+    g_vpos += len;
+    rem = (0u - g_vpos) & (VBUF_RING - 1);
+    return rem < VBUF_GUARD ? video_pad(rem) : 0;
 }
 
 static int send_header(const uint8_t *avcc, uint32_t n, unsigned w, unsigned h)
@@ -474,6 +461,26 @@ static int send_header(const uint8_t *avcc, uint32_t n, unsigned w, unsigned h)
     lg("HEADER avcC=%u %ux%u", (unsigned)n, w, h);
     cm_session(w, h, avcc, n);
     return 0;
+}
+
+/* Zero-copy 2-part stream write (SEI + IDR) directly into the packet buffer. */
+static int video_data2(const unsigned char *p1, uint32_t n1, const unsigned char *p2, uint32_t n2)
+{
+    uint32_t total = n1 + n2, rem = (0u - g_vpos) & (VBUF_RING - 1);
+    if (rem && total > rem && video_pad(rem)) return -1;
+    while (n1 || n2) {
+        uint32_t room = DATA_MAX - pk.dlen, c1, c2;
+        if (!room || pk.n >= ENT_MAX) { if (pkt_flush()) return -1; continue; }
+        c1 = n1 < room ? n1 : room;
+        c2 = n2 < (room - c1) ? n2 : (room - c1);
+        if (c1) { memcpy(P() + 8 + pk.dlen, p1, c1); p1 += c1; n1 -= c1; }
+        if (c2) { memcpy(P() + 8 + pk.dlen + c1, p2, c2); p2 += c2; n2 -= c2; }
+        if (ent(pk.dlen, c1 + c2)) return -1;
+        pk.dlen += c1 + c2;
+    }
+    g_vpos += total;
+    rem = (0u - g_vpos) & (VBUF_RING - 1);
+    return rem < VBUF_GUARD ? video_pad(rem) : 0;
 }
 
 /* v52: v51 car: SEI prefill never starts the clock (DSP sits in waitForAudioData).
