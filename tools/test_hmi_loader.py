@@ -72,7 +72,9 @@ static void* m_dlsym(void*, const char* name) { assert(!strcmp(name, "aap_hmi_v2
 static void native_delete(void*) {}
 static void (*fake_vt[2])(void*) = {0, native_delete};
 int main() {
-    bmw::IDispatcher* d = 0; bmw::Bundle* b = 0;
+    static unsigned long dummy_d[2], dummy_b[2];
+    bmw::IDispatcher* d = reinterpret_cast<bmw::IDispatcher*>(dummy_d);
+    bmw::Bundle* b = reinterpret_cast<bmw::Bundle*>(dummy_b);
     /* 1: HDD up at create: started at once, loaded mark, no thread */
     mounted = 1; fake_pu = 1;
     void* app = aap_create(*d, "AAPlugin", *b, *b);
