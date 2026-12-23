@@ -66,7 +66,8 @@ static bool stop(void*) { return true; }
 static bool dispatch(unsigned id, void*, const bmw::Parcel&) { ++calls; return id == ACTION_CONNECT; }
 static int run(void (*fn)(void*), void* arg, void* pu) { ++runs; assert(pu == &fake_pu); if (!run_ok) return 0; posted = fn; posted_arg = arg; return 1; }
 static const AapHmi* entry() { static const AapHmi h = {start, stop, dispatch, run}; return &h; }
-extern "C" void* dlsym(void*, const char* name) { assert(!strcmp(name, "aap_hmi_v2")); return (void*)entry; }
+static void* m_dlsym(void*, const char* name) { assert(!strcmp(name, "aap_hmi_v2")); return (void*)entry; }
+#define dlsym m_dlsym
 """ + loader + r"""
 static void native_delete(void*) {}
 static void (*fake_vt[2])(void*) = {0, native_delete};
