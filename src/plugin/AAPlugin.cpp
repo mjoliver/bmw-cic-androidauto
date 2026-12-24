@@ -530,6 +530,7 @@ static int iba_list(void* proxy, unsigned offset, void* cb, int property = 0) {
     if (!iba_before("register listener")) return 0;
     return ((AddListener)(property ? iba_a(0x082c2268UL) : iba_a(0x082c2148UL)))(iba_off(proxy, cm_offset(offset)), g_iba_target, cb, 0);
 }
+static void dn_subscribe();
 static int iba_check(bmw::PluginApp* app) {
     if (g_iba_checked) return g_iba.ready;
     if (g_iba_tid == -1) g_iba_tid = pthread_self();
@@ -553,6 +554,7 @@ static int iba_check(bmw::PluginApp* app) {
     IBA_LIST(g_iba_cm, 0x78c, iba_release_err)
 #undef IBA_LIST
     audio_table_init();
+    dn_subscribe();
     g_iba.checked(); alog("CHECK_OK"); return 1;
 }
 static unsigned g_b0909_role;
@@ -922,6 +924,7 @@ static void park_tick(bmw::PluginApp* app) {
 static void iba_do(bmw::PluginApp* app, int stopping) {
     if (pthread_self() != g_iba_tid) { iba_ui(app, "Action outside the HMI thread"); return; }
     if (!g_iba.ready) { if (!stopping) iba_check(app); return; }
+    dn_subscribe();
     if (g_iba_suspended) { iba_ui(app, "Callback outside the HMI thread"); return; }
     if (g_cam_view) return;              /* camera guard: the sink is HmiMain's until the view is gone */
     g_iba.expire(mono_ms());
@@ -2127,7 +2130,7 @@ static int gps_is_phone() {
 }
 static void settings_refresh(bmw::PluginApp* app) {
     int dn = daynight_cfg_mode();
-    const char* dn_val = dn == 3 ? "Sun (UK)" : dn == 2 ? "Car Sensor" : dn == 1 ? "Always Night" : dn == 0 ? "Always Day" : "Auto (Phone)";
+    const char* dn_val = dn == 2 ? "Car Sensor" : dn == 1 ? "Always Night" : dn == 0 ? "Always Day" : "Auto (Phone)";
     int bst = boost_cfg_db();
     const char* bst_val = bst >= 8 ? "+9 dB" : bst > 0 ? "+4.5 dB" : "Off";
     ui_kv(app, MODEL_SET_NIGHT, "Night Mode", dn_val);
@@ -2220,26 +2223,21 @@ static void toggle_flag_file(const char* path) {
 static bool onSetNight(void* obj, const bmw::Parcel&) {
     bmw::PluginApp* app = static_cast<bmw::PluginApp*>(obj);
     int cur = daynight_cfg_mode(), next;
-    /* Cycle: Sun (UK) (3) -> Car Sensor (2) -> Always Night (1) -> Always Day (0) -> Auto Phone (-1) -> Sun (UK) (3).
-       Car/Night/Day switch live when started in one of those modes; crossing Sun or Auto applies on next Connect. */
+    /* Cycle: Car Sensor (2) -> Always Night (1) -> Always Day (0) -> Auto Phone (-1) -> Car Sensor (2).
+       Car/Night/Day all announce NIGHT_DATA and switch live; crossing Auto Phone applies on next Connect. */
     unlink(AAP_DAYNIGHT_TXT);
     unlink(AAP_CARNIGHT_ON);
-    if (cur == 3) {
-        int f = open(AAP_CARNIGHT_ON, O_WRONLY | O_CREAT | O_TRUNC, 0644); if (f >= 0) close(f);
-        next = 2;
-    } else if (cur == 2) {
+    if (cur == 2) {
         put_file(AAP_DAYNIGHT_TXT, "night\n"); next = 1;
     } else if (cur == 1) {
         put_file(AAP_DAYNIGHT_TXT, "day\n"); next = 0;
     } else if (cur == 0) {
         next = -1; /* Auto (Phone): neither file exists */
     } else {
-        put_file(AAP_DAYNIGHT_TXT, "sun 0\n"); next = 3;
+        put_file(AAP_DAYNIGHT_TXT, "car\n"); next = 2;
     }
     daynight_force_tick();
-    if (g_aa_polling && (((next >= 0 && next <= 2) != (g_night_sess_mode >= 0 && g_night_sess_mode <= 2)) ||
-                         ((next == 3) != (g_night_sess_mode == 3))))
-        g_reconnect_hint = 1;
+    if (g_aa_polling && ((next >= 0) != (g_night_sess_mode >= 0))) g_reconnect_hint = 1;
     status_line(app);
     return true;
 }
@@ -2776,19 +2774,24 @@ static void roller_restore() {
     }
     g_rol.down = 0;
 }
-/* ---- BMW Car Automatic Day/Night (CPxyVehicle::CDayNight_ChangeOver -> CICAA_IN_NIGHT) ----
- * Dual-path detection so E9x retrofits work across C1A, C16A, C13 and C10:
- *  1) Direct property read on verified 9283417A (E9x C1A), E60 and F30 builds (instant initial
- *     state even when headlights were already on before Connect).
+/* ---- BMW Car Automatic Day/Night (CPxyVehicle::CDayNight_ChangeOver + Dipped Beam -> CICAA_IN_NIGHT) ----
+ * Dual-source, MOST-subscribed detection so E9x/E60/F30/F01 follow real RLS / auto xenon headlights:
+ *  1) Direct CPxyVehicle properties on verified 9283417A (E9x C1A), E60 LCI and F30/F01 builds:
+ *     - CDayNight_ChangeOver (+0x320c, valid +0x64, value +0x7c: 1 = day, 2 = night)
+ *     - Dipped Beam / Low-Beam Headlights (+0xdec, valid +0x64, value +0x80: 1 = ON -> night, 0 = OFF -> day)
+ *     Both MUST have a MOST property listener registered via AddPropertyListener (iba_a(0x082c2268)) on
+ *     the HMI thread (dn_subscribe) so the MOST-CAN gateway pushes live status updates into HmiMain.
  *  2) Universal SH-4 shape-verified vtable[8] listener on _ZTVN11CPxyVehicle20CDayNight_ChangeOverE
- *     (checks status opcode 0x880c and property value +0x7c 0x757c) for C16A/C13/C10 and all
- *     live RLS / xenon / tunnel transitions without per-build address tables. */
+ *     as fallback for C16A/C13/C10 builds. */
 static const char kDayNightVtable[] = "_ZTVN11CPxyVehicle20CDayNight_ChangeOverE";
 static unsigned long* g_dn_slot = 0;
 static unsigned long g_dn_orig = 0;
 static volatile unsigned long g_dn_prop = 0;
+static volatile unsigned long g_dip_prop = 0;
+static int g_dn_subscribed = 0;
 static volatile int g_dn_hook_val = -1;
 static int g_dn_sent = -1;
+static void dn_noop_cb() {}
 static int dn_code_ok(const unsigned short* code) {
     int has_op12 = 0, has_off124 = 0;
     for (unsigned i = 0; i + 2 <= 128; ++i) {
@@ -2812,14 +2815,29 @@ static int dn_hook(void* self, void* msg) {
     }
     return rc;
 }
+static void dn_subscribe() {
+    if (g_dn_subscribed || !g_iba_target_live || pthread_self() != g_iba_tid) return;
+    if (!g_dn_prop && !g_dip_prop) return;
+    typedef int (*AddListener)(void*, void*, void*, unsigned);
+    AddListener add = (AddListener)iba_a(0x082c2268UL);
+    g_dn_subscribed = 1;
+    if (g_dn_prop) {
+        int rc = add((void*)g_dn_prop, g_iba_target, (void*)&dn_noop_cb, 0);
+        alog_val("daynight car: CDayNight_ChangeOver listener", rc);
+    }
+    if (g_dip_prop) {
+        int rc = add((void*)g_dip_prop, g_iba_target, (void*)&dn_noop_cb, 0);
+        alog_val("daynight car: dipped beam listener", rc);
+    }
+}
 static void dn_install(void* self) {
     unsigned long* vt = self ? (unsigned long*)dlsym(self, kDayNightVtable) : 0;
     if (!vt || ((unsigned long)vt & 3UL)) { alog("daynight car: CDayNight_ChangeOver vtable missing"); return; }
     if (!g_dn_prop) {
-        static const struct { const IbaXlat* xlat; unsigned long getter, off; } kDn[] = {
-            {0,        0x08cc72e8U, 0x320cU},              /* 9283417A E9x C1A */
-            {kXlatE60, 0x08cc643cU, 0x320cU},              /* B1107-501-1121A E60 LCI */
-            {kXlatF30, 0x08cc76f0U, 0x320cU},              /* B1107-501-1123S F30 */
+        static const struct { const IbaXlat* xlat; unsigned long getter, off, dip_off, dip_vptr; } kDn[] = {
+            {0,        0x08cc72e8U, 0x320cU, 0x0decU, 0x092269c0UL}, /* 9283417A E9x C1A */
+            {kXlatE60, 0x08cc643cU, 0x320cU, 0x0decU, 0x09225854UL}, /* B1107-501-1121A E60 LCI (-0x116c) */
+            {kXlatF30, 0x08cc76f0U, 0x320cU, 0x0decU, 0x0922719cUL}, /* B1107-501-1123S F30/F01 (+0x7dc) */
         };
         const IbaProfile* pr = iba_profile_select();
         for (unsigned i = 0; pr && i < sizeof kDn / sizeof kDn[0]; ++i) {
@@ -2833,6 +2851,16 @@ static void dn_install(void* self) {
                 alog_val("daynight car: direct CPxyVehicle verified, raw", *(volatile int*)(prop + 0x7c));
             } else {
                 alog("daynight car: direct CPxyVehicle vptr mismatch");
+            }
+            if (kDn[i].dip_off && kDn[i].dip_vptr) {
+                unsigned long dip = (unsigned long)veh + kDn[i].dip_off;
+                unsigned long got = *(unsigned long*)dip;
+                if (got == kDn[i].dip_vptr) {
+                    g_dip_prop = dip;
+                    alog_val("daynight car: dipped beam proxy verified, +80", *(volatile int*)(dip + 0x80));
+                } else {
+                    alog_val("daynight car: dipped beam vptr mismatch", (int)got);
+                }
             }
             break;
         }
@@ -2849,6 +2877,7 @@ static void dn_install(void* self) {
     }
 }
 static void dn_restore() {
+    g_dn_subscribed = 0;
     if (g_dn_slot) {
         if (*g_dn_slot == (unsigned long)&dn_hook) *g_dn_slot = g_dn_orig;
         g_dn_slot = 0;
@@ -2862,7 +2891,6 @@ static int daynight_cfg_mode() {
         while (i < n && (b[i] == ' ' || b[i] == '\t' || b[i] == '\r' || b[i] == '\n')) ++i;
         if (i < n) {
             char c = (char)(b[i] | 0x20);
-            if (c == 's') return 3;                        /* "sun ..." (solar altitude) */
             if (c == 'c') return 2;                        /* "car" */
             if (c == 'n' || b[i] == '1') return 1;         /* "night" */
             if (c == 'd') {
@@ -2877,17 +2905,35 @@ static int daynight_cfg_mode() {
     return file_exists(AAP_CARNIGHT_ON) ? 2 : -1;
 }
 static int daynight_car_read() {
+    static int last_dn = -999, last_dip = -999;
+    int dn_raw = -1, dip = -1;
     unsigned long prop = g_dn_prop;
-    if (prop && *(volatile int*)(prop + 0x64)) {
-        int raw = *(volatile int*)(prop + 0x7c);
-        if (raw == 1 || raw == 2) return raw == 2 ? 1 : 0;
+    if (prop && *(volatile int*)(prop + 0x64))
+        dn_raw = *(volatile int*)(prop + 0x7c);
+    if (dn_raw != last_dn) {
+        last_dn = dn_raw;
+        alog_val("daynight car: ChangeOver raw (-1 invalid)", dn_raw);
     }
+    unsigned long dp = g_dip_prop;
+    if (dp && *(volatile int*)(dp + 0x64))
+        dip = *(volatile int*)(dp + 0x80);
+    if (dip != last_dip) {
+        last_dip = dip;
+        alog_val("daynight car: dipped beam (-1 invalid)", dip);
+        if (dp && dip >= 0) {
+            alog_val("daynight car: dipped beam +7c", *(volatile int*)(dp + 0x7c));
+            alog_val("daynight car: dipped beam +84", *(volatile int*)(dp + 0x84));
+        }
+    }
+    if (dn_raw == 2) return 1;
+    if (dn_raw == 1) return 0;
+    if (dip >= 0) return dip == 1 ? 1 : 0;
     return g_dn_hook_val;
 }
 static void daynight_tick() {
     if (!g_aa_input) return;
     int m = daynight_cfg_mode();
-    if (m < 0 || m == 3) return;                           /* Auto (Phone) or solar aa_night.h */
+    if (m < 0) return;                                     /* Auto (Phone): NIGHT_DATA not announced */
     int v = m == 2 ? daynight_car_read() : m;
     if (v < 0) v = g_dn_sent >= 0 ? g_dn_sent : 0;
     if (v != g_dn_sent) alog_val("daynight -> AA night", v);
