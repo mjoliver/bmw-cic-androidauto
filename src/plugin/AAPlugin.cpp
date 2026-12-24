@@ -320,12 +320,17 @@ static void key_sample(int focus, const KeyMap* map) {
  * AA was hidden as if the user had left it and stayed hidden after the camera. A focus loss
  * followed by the camera view within 3 s counts as the camera's: AA comes back after it. */
 static volatile long g_focus_left_ms = 0;
+static volatile long g_opt_hide_ms = 0;
 static volatile int g_cam_took_aa = 0;
+static int fs_active();
 static void key_dispatch(int focus, const unsigned* values, unsigned valid) {
     if (!focus) {
         /* First key on the (empty) AA page after a focus loss: bring the picture back
            instead of sending the key to the phone (fallback for the focus path below). */
-        if (g_focus_left && !g_live_user && g_aa_polling) { g_live_user = 1; g_focus_left = 0; alog("key -> resume AA display"); return; }
+        if (g_focus_left && !g_live_user && g_aa_polling &&
+            (!g_opt_hide_ms || (unsigned long)(mono_ms() - g_opt_hide_ms) > 2000UL)) {
+            g_live_user = 1; g_focus_left = 0; alog("key -> resume AA display"); return;
+        }
         aa_forward_key(values, valid);
         return;
     }
@@ -334,20 +339,27 @@ static void key_dispatch(int focus, const unsigned* values, unsigned valid) {
        display is neither closed under the camera nor left closed after it (issues 47, 31). */
     if (g_cam_view || (g_cam_gone_ms && (unsigned long)(mono_ms() - g_cam_gone_ms) < 2000UL)) { alog("camera guard: page event held back"); return; }
     /* MENU / leaving our page while AA is shown -> back to the car UI (AA keeps running).
-       Applied 1.5 s later by cam_tick(), unless the camera view shows up meanwhile. */
+       In Split Screen mode, moving focus right into BMW's Split Screen pane keeps page 210 visible:
+       keep AA on the left while the user controls BMW's right pane. */
     if (g_live_disp) {
-        /* As the CarPlay port: only flags here, the hide follows from auto_tick (park_tick). Hiding inside the
-           focus event (old "fast switch at once", 2026-12-13) ran within OPTION's setActiveApp and the HMI's
-           show list was refused (rc 4): black screen (car 2026-12-15). */
+        if (fs_active() && g_vis_shown) {
+            alog("focus lost to split screen -> AA stays");
+            return;
+        }
+        /* As the CarPlay port: only flags here, the hide follows from auto_tick (park_tick). */
         if ((unsigned long)(mono_ms() - g_live_disp_ms) > 2000UL) {
             g_live_user = 0; g_focus_left = 1; g_park_want = 1; g_focus_left_ms = mono_ms();
+            auto_request(0);
             alog("focus lost -> AA hidden at the next tick");
         }
         return;
     }
     /* Focus came back to the AA page (end of PDC/reverse camera, BACK from the menu, an
        OPTION overlay closed...): resume the display by itself, the session never stopped. */
-    if (g_focus_left && g_aa_polling) { g_focus_left = 0; g_live_user = 1; alog("focus back -> resume AA display"); }
+    if (g_focus_left && g_aa_polling &&
+        (!g_opt_hide_ms || (unsigned long)(mono_ms() - g_opt_hide_ms) > 2000UL)) {
+        g_focus_left = 0; g_live_user = 1; alog("focus back -> resume AA display");
+    }
 }
 static bool onKeys(void*, const KeyMap& map) { page_open_confirm("AA page open: confirmed by key"); key_sample(0, &map); return false; }
 static bool onFocus(void*, const KeyMap& map) { key_sample(1, &map); return false; }
@@ -917,7 +929,7 @@ static void park_tick(bmw::PluginApp* app) {
         menu_restore();
         g_parked = 1; g_live_disp = 0; g_vis_shown = 0; page_open_disarm();
         alog("fast switch: AA hidden, decoder keeps running");
-        if (g_opt_page) { g_opt_page = 0; alog("KEY option: plugin page"); app->triggerEvent(EVENT_MAIN); }
+        if (g_opt_page) { g_opt_page = 0; g_focus_left = 0; g_opt_hide_ms = mono_ms(); alog("KEY option: plugin page"); app->triggerEvent(EVENT_MAIN); }
     } else {
         unlink(AAP_PARK_FLAG);
         menu_hide_for_video();
@@ -1672,6 +1684,8 @@ static void* aux_thread(void*) {
             if (md && g_menu_swallowed && !g_menu_hold_fired && d && !g_cam_view && now_ms - md >= 650UL) {
                 g_menu_hold_fired = 1;
                 g_live_user = 0;
+                g_focus_left = 0;
+                g_opt_hide_ms = mono_ms();
                 g_opt_page = 1;
                 alog("KEY menu hold (650ms) -> AA page (immediate)");
             }
@@ -1964,7 +1978,7 @@ static void aa_poll_body() {
     bmw::PluginApp* app = g_app;
     char st[96];
     int live_req = 0;
-    g_live_user = 1; keymap_load();
+    g_live_user = 1; g_focus_left = 0; g_opt_hide_ms = 0; keymap_load();
     if (g_auto_session && g_recover_hidden) { g_live_user = 0; g_focus_left = 1; }   /* reconnect in the background */
     alog("=== AA session ===");
     show_step(app, "Waiting for phone 20%");
@@ -2291,6 +2305,7 @@ static bool onSetFps30(void* obj, const bmw::Parcel&) {
 }
 static bool onSetSplit(void* obj, const bmw::Parcel&) {
     toggle_flag_file(AAP_SPLIT_ON);
+    if (!file_exists(AAP_SPLIT_ON)) { fs_off(); fs_unhook(); }
     if (g_aa_polling) g_reconnect_hint = 1;
     status_line(static_cast<bmw::PluginApp*>(obj));
     return true;
@@ -2638,6 +2653,9 @@ static void tui_keys_release(const char* why) {
 static int hk_key_hook(void* self, unsigned key, int pressed, int is_long, int* steps) {
     unsigned k = key & 0xffffu;
     int active = g_live_disp && !g_cam_view;
+    /* In Split Screen mode, Tilt Right (key 12) is not taken by TerminalUI so HmiMain moves focus
+       into BMW's right-hand Split Screen pane (tilt Left returns focus to AA). */
+    if (k == 12 && active && fs_active()) return 0;
     if (k == CIC_KEY_MENU && g_tk_appmgr_ok) {
         if (pressed) {
             if (active) {
@@ -2645,7 +2663,7 @@ static int hk_key_hook(void* self, unsigned key, int pressed, int is_long, int* 
                     /* Hold MENU (~0.65 s) acts as OPTION for CCC-controller retrofits: hides AA to plugin page. */
                     if (!g_menu_hold_fired) {
                         g_menu_hold_fired = 1;
-                        g_live_user = 0; g_opt_page = 1;
+                        g_live_user = 0; g_focus_left = 0; g_opt_hide_ms = mono_ms(); g_opt_page = 1;
                         alog("KEY menu long -> AA page (picture hidden, AA keeps running)");
                     }
                     return 1;
@@ -2670,7 +2688,7 @@ static int hk_key_hook(void* self, unsigned key, int pressed, int is_long, int* 
                 else if (fired) {
                     /* Already hid AA while held; consume release cleanly. */
                 } else if (held >= 650UL) {
-                    g_live_user = 0; g_opt_page = 1;
+                    g_live_user = 0; g_focus_left = 0; g_opt_hide_ms = mono_ms(); g_opt_page = 1;
                     alog("KEY menu hold -> AA page (picture hidden, AA keeps running)");
                 } else {
                     int rc = aa_key(AA_KEY_HOME, 1);
@@ -2689,7 +2707,7 @@ static int hk_key_hook(void* self, unsigned key, int pressed, int is_long, int* 
         } else if (g_opt_held) {
             g_opt_held = 0;
             tui_keys_release("KEY option");
-            g_live_user = 0; g_opt_page = 1;
+            g_live_user = 0; g_focus_left = 0; g_opt_hide_ms = mono_ms(); g_opt_page = 1;
             alog("KEY option -> AA page (picture hidden, AA keeps running)");
             return 1;
         }
@@ -2977,8 +2995,10 @@ static unsigned long* g_ccs_slot = 0;
 static unsigned long g_ccs_orig = 0;
 static volatile int g_ccs_menu_down = 0;
 static int ccs_code_ok(const unsigned short* code) {
+    for (unsigned i = 0; i < 16; ++i)
+        if (code[i] == 0x4f22) return 1;                   /* sts.l pr,@-r15 prologue */
     for (unsigned i = 0; i + 2 <= 128; ++i)
-        if (code[i] == 0x880c && (code[i + 1] & 0xff00) == 0x8900) return 1;
+        if (code[i] == 0x880c && (code[i + 1] & 0xf900) == 0x8900) return 1;
     return 0;
 }
 static int ccs_hook(void* self, void* msg) {
@@ -3035,7 +3055,9 @@ static void ccs_install(void* self) {
         g_ccs_orig = fn; g_ccs_slot = slot; *slot = (unsigned long)&ccs_hook;
         alog("keys ccs menu hook=1");
     } else {
-        alog("keys ccs menu hook=0");
+        char b[96]; unsigned n = put_str(b, 0, "keys ccs menu hook=0 vt=");
+        n = put_hex(b, n, (unsigned long)vt); n = put_str(b, n, " fn=");
+        n = put_hex(b, n, fn); b[n] = 0; alog(b);
     }
 }
 static void ccs_restore() {
@@ -3076,6 +3098,7 @@ typedef int (*PeerSizeFn)(void*);
 typedef void (*BmpAlphaFn)(void*, unsigned);
 typedef void (*FreezeFn)(void*, int);
 static int fs_hooked() { return g_fs.vt != 0; }
+static int fs_active() { return g_fs.on != 0; }
 static int fs_pictures(void* self, unsigned char** out) {
     if (!g_fs.bmp_vptr || !fs_hooked() || !self) return 0;
     int size = ((PeerSizeFn)g_fs.vt[FS_SIZE_SLOT])(self);
@@ -3297,6 +3320,9 @@ static void keys_install() {
     if (file_exists(AAP_SPLIT_ON)) {
         fs_lookup();
         bar_lookup(self);
+    } else {
+        fs_off();
+        fs_unhook();
     }
     g_dn_sent = -1;
 }
