@@ -53,6 +53,7 @@ jobs:
           python3 tools/test_autoconnect.py
           python3 tools/test_b0909.py
           python3 tools/test_cadence.py
+          python3 tools/test_daynight.py
           python3 tools/test_dsp_recovery.py
           python3 tools/test_flip_stats.py
           python3 tools/test_gcm_flow.py

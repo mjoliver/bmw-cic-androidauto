@@ -137,6 +137,7 @@ static const char* const kAapTexts[] = {
  AAP_ROW("Settings", "Ajustes", "Einstellungen", "Réglages", "Impostazioni", "Instellingen", "Definições", "Ustawienia"),
  AAP_ROW("Back", "Atrás", "Zurück", "Retour", "Indietro", "Terug", "Voltar", "Wstecz"),
  AAP_ROW("Night Mode", "Modo noche", "Nachtmodus", "Mode nuit", "Modalità notte", "Nachtmodus", "Modo noturno", "Tryb nocny"),
+ AAP_ROW("Sun (UK)", "Sol (UK)", "Sonne (UK)", "Soleil (UK)", "Sole (UK)", "Zon (UK)", "Sol (UK)", "Słońce (UK)"),
  AAP_ROW("Car Sensor", "Sensor coche", "Fahrzeugsensor", "Capteur voiture", "Sensore auto", "Autosensor", "Sensor carro", "Czujnik auta"),
  AAP_ROW("Auto (Phone)", "Auto (móvil)", "Auto (Telefon)", "Auto (tél.)", "Auto (tel.)", "Auto (tel.)", "Auto (tel.)", "Auto (tel.)"),
  AAP_ROW("Always Night", "Siempre noche", "Immer Nacht", "Toujours nuit", "Sempre notte", "Altijd nacht", "Sempre noite", "Zawsze noc"),

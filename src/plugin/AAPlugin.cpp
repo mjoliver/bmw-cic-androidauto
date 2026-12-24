@@ -1908,7 +1908,7 @@ typedef int (*fn_media)(char*, unsigned);
 static fn_media g_aa_media = 0;
 static char g_media_shown[160];
 static volatile int g_reconnect_hint = 0;
-static int g_night_sess_on = 0;
+static int g_night_sess_mode = -1;
 static void show_media_or_step(bmw::PluginApp* app, const char* step, bool allow_media) {
     if (g_reconnect_hint && g_aa_polling) {
         g_media_shown[0] = 0;
@@ -2088,7 +2088,7 @@ static bool connect_aa(bmw::PluginApp* app, int automatic) {
     if (g_logs) mkdir(AAP_LOGDIR, 0755);
     g_auto_session = automatic;
     g_reconnect_hint = 0;
-    g_night_sess_on = daynight_cfg_mode() >= 0 ? 1 : 0;
+    g_night_sess_mode = daynight_cfg_mode();
     daynight_tick();
     int rc = g_aa_start();
     if (rc != 0) { show_step(app, "Unable to start AA"); return true; }
@@ -2127,7 +2127,7 @@ static int gps_is_phone() {
 }
 static void settings_refresh(bmw::PluginApp* app) {
     int dn = daynight_cfg_mode();
-    const char* dn_val = dn == 2 ? "Car Sensor" : dn == 1 ? "Always Night" : dn == 0 ? "Always Day" : "Auto (Phone)";
+    const char* dn_val = dn == 3 ? "Sun (UK)" : dn == 2 ? "Car Sensor" : dn == 1 ? "Always Night" : dn == 0 ? "Always Day" : "Auto (Phone)";
     int bst = boost_cfg_db();
     const char* bst_val = bst >= 8 ? "+9 dB" : bst > 0 ? "+4.5 dB" : "Off";
     ui_kv(app, MODEL_SET_NIGHT, "Night Mode", dn_val);
@@ -2220,22 +2220,26 @@ static void toggle_flag_file(const char* path) {
 static bool onSetNight(void* obj, const bmw::Parcel&) {
     bmw::PluginApp* app = static_cast<bmw::PluginApp*>(obj);
     int cur = daynight_cfg_mode(), next;
-    /* Cycle: Car Sensor (2) -> Always Night (1) -> Always Day (0) -> Auto Phone (-1) -> Car Sensor (2).
-       Car/Night/Day all use NIGHT_DATA so switching among them applies live without reconnecting. */
+    /* Cycle: Sun (UK) (3) -> Car Sensor (2) -> Always Night (1) -> Always Day (0) -> Auto Phone (-1) -> Sun (UK) (3).
+       Car/Night/Day switch live when started in one of those modes; crossing Sun or Auto applies on next Connect. */
     unlink(AAP_DAYNIGHT_TXT);
     unlink(AAP_CARNIGHT_ON);
-    if (cur == 2) {
+    if (cur == 3) {
+        int f = open(AAP_CARNIGHT_ON, O_WRONLY | O_CREAT | O_TRUNC, 0644); if (f >= 0) close(f);
+        next = 2;
+    } else if (cur == 2) {
         put_file(AAP_DAYNIGHT_TXT, "night\n"); next = 1;
     } else if (cur == 1) {
         put_file(AAP_DAYNIGHT_TXT, "day\n"); next = 0;
     } else if (cur == 0) {
         next = -1; /* Auto (Phone): neither file exists */
     } else {
-        int f = open(AAP_CARNIGHT_ON, O_WRONLY | O_CREAT | O_TRUNC, 0644); if (f >= 0) close(f);
-        next = 2;
+        put_file(AAP_DAYNIGHT_TXT, "sun 0\n"); next = 3;
     }
     daynight_force_tick();
-    if (g_aa_polling && ((next >= 0) != g_night_sess_on)) g_reconnect_hint = 1;
+    if (g_aa_polling && (((next >= 0 && next <= 2) != (g_night_sess_mode >= 0 && g_night_sess_mode <= 2)) ||
+                         ((next == 3) != (g_night_sess_mode == 3))))
+        g_reconnect_hint = 1;
     status_line(app);
     return true;
 }
@@ -2858,6 +2862,7 @@ static int daynight_cfg_mode() {
         while (i < n && (b[i] == ' ' || b[i] == '\t' || b[i] == '\r' || b[i] == '\n')) ++i;
         if (i < n) {
             char c = (char)(b[i] | 0x20);
+            if (c == 's') return 3;                        /* "sun ..." (solar altitude) */
             if (c == 'c') return 2;                        /* "car" */
             if (c == 'n' || b[i] == '1') return 1;         /* "night" */
             if (c == 'd') {
@@ -2882,7 +2887,7 @@ static int daynight_car_read() {
 static void daynight_tick() {
     if (!g_aa_input) return;
     int m = daynight_cfg_mode();
-    if (m < 0) return;
+    if (m < 0 || m == 3) return;                           /* Auto (Phone) or solar aa_night.h */
     int v = m == 2 ? daynight_car_read() : m;
     if (v < 0) v = g_dn_sent >= 0 ? g_dn_sent : 0;
     if (v != g_dn_sent) alog_val("daynight -> AA night", v);

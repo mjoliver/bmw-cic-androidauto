@@ -2,7 +2,9 @@
  * usage: c64avc_dec_host in.264 out.yuv */
 #include <stdio.h>
 #include <stdlib.h>
+#ifdef _WIN32
 #include <malloc.h>
+#endif
 #include <string.h>
 #include "c64avc_internal.h"
 
@@ -29,7 +31,16 @@ static void check_ref(void *user, uint32_t y, uint32_t w, const uint8_t *yt, con
     }
 }
 
-static void *al(size_t n) { void *p = 0; size_t a = (n + 127) & ~(size_t)127; p = _aligned_malloc(a, 128); memset(p, 0, a); return p; }
+static void *al(size_t n)
+{
+    void *p = 0; size_t a = (n + 127) & ~(size_t)127;
+#ifdef _WIN32
+    p = _aligned_malloc(a, 128);
+#else
+    if (posix_memalign(&p, 128, a)) p = 0;
+#endif
+    memset(p, 0, a); return p;
+}
 
 static size_t next_sc(const unsigned char *b, size_t n, size_t i, size_t *pl)
 {

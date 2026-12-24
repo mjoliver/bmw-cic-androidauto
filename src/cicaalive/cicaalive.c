@@ -284,11 +284,13 @@ static void dsp_close(void)
         }
         if (d.strm) drain = dspipc_drain(d.strm);
         /* Like writer_dm642 dspIntSendData, act while we still own the stream.
-           A failed open (29) alone gives no authority to reboot the decoder. */
-        if (d.ack_timeout && d.pending && d.strm && d.h && drain == 8) {
+           A failed open (29) alone gives no authority to reboot the decoder.
+           A DSP that never answered Start is stuck too, although Stop/drain hands the
+           buffer back (drain 0): an E60 log showed that on every retry. */
+        if (d.ack_timeout && d.pending && d.strm && d.h && (drain == 8 || !d.started)) {
             int stuck;
             pthread_mutex_lock(&d.mu);
-            stuck = !d.buf_back && !d.stopped && !d.fatal;
+            stuck = (!d.buf_back || !d.started) && !d.stopped && !d.fatal;
             pthread_mutex_unlock(&d.mu);
             if (stuck && !stop_requested()) {
                 d.recovery = -1;

@@ -26,7 +26,7 @@ code = r"""
 #define usleep(n) ((void)0)
 #define lg(...) ((void)0)
 static int stop, waits, late, immediate, stops, opens, reject, drains, cancel, refusals;
-static int reboot_count, reboot_rc, drain_rc, free_rc, recover_ok, bad_create;
+static int reboot_count, reboot_rc, drain_rc, free_rc, recover_ok, bad_create, mute;
 static unsigned char buf[0x840c];
 static int stop_requested(void){return stop;}
 """ + section("typedef struct { int fd; unsigned char *ptr;", "int dspipc_create(") + section(
@@ -49,14 +49,14 @@ static int timed(void) {
 #define dspipc_free(h,m) free_rc
 #define dspipc_destroy(h) (assert((h)==buf),0)
 static int dspipc_reboot(void *h){
-    assert(h==buf && d.strm && d.start_sent && d.pending && !d.buf_back);
-    ++reboot_count;
-    if(recover_ok) immediate=1;
+    assert(h==buf && d.strm && d.start_sent && d.pending && (!d.buf_back || !d.started));
+    ++reboot_count; stops=0;   /* the rebooted DSP has seen no Stop */
+    if(recover_ok) {immediate=1;mute=0;}
     return reboot_rc;
 }
 #define dspipc_senddata(s,p) (d.buf_back=immediate,0)
 static int send_cmd(const char *n,unsigned id,const void *p,unsigned l){
-    if (id==0xe1) {if(reject)return 1;d.started=1;}
+    if (id==0xe1) {if(reject)return 1;d.started=!mute;}
     if (id==0xe2) ++stops;
     return 0;
 }
@@ -73,7 +73,7 @@ static int live_once(ring_hdr *r,uint32_t v){
 """ + live[live.index("static int live_session("):live.index("static int live(int")] + r"""
 static void reset(void){
     memset(&d,0,sizeof d);
-    reboot_count=reboot_rc=drain_rc=free_rc=recover_ok=bad_create=0;
+    reboot_count=reboot_rc=drain_rc=free_rc=recover_ok=bad_create=mute=0;
     stop=waits=late=immediate=stops=opens=reject=drains=cancel=refusals=0;
 }
 int main(void){
@@ -88,6 +88,18 @@ int main(void){
     reset(); drain_rc=8; reboot_rc=31;
     assert(live_session(0,0)==3 && reboot_count==1 && opens==1);
     reset(); drain_rc=8; late=1;
+    assert(live_session(0,0)==1 && !reboot_count);
+    /* Start never answered, buffer handed back by Stop/drain (drain 0): reboot once, reopen */
+    reset(); mute=1; late=1; recover_ok=1;
+    assert(!live_session(0,0) && reboot_count==1 && opens==2 && d.started);
+    reset(); mute=1; late=1;
+    assert(live_session(0,0)==3 && reboot_count==1 && opens==2);
+    reset(); mute=1; late=1; reboot_rc=31;
+    assert(live_session(0,0)==3 && reboot_count==1 && opens==1);
+    reset(); mute=1; cancel=1;
+    assert(!live_session(0,0) && !reboot_count);
+    /* Start answered, buffer handed back by Stop/drain: no reboot, as before */
+    reset(); late=1;
     assert(live_session(0,0)==1 && !reboot_count);
     reset(); drain_rc=8; cancel=1;
     assert(!live_session(0,0) && !reboot_count);
