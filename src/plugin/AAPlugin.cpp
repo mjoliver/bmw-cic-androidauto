@@ -82,6 +82,12 @@ static unsigned int put_str(char* buf, unsigned int pos, const char* s) {
     while (*s) buf[pos++] = *s++;
     return pos;
 }
+static unsigned int put_hex(char* buf, unsigned int pos, unsigned long v) {
+    static const char h[] = "0123456789abcdef";
+    buf[pos++] = '0'; buf[pos++] = 'x';
+    for (int sh = 28; sh >= 0; sh -= 4) buf[pos++] = h[(v >> sh) & 0xfUL];
+    return pos;
+}
 static unsigned int str_eq(const char* a, const char* b) {
     while (*a && *a == *b) { ++a; ++b; }
     return *a == *b;
