@@ -11,8 +11,11 @@ code = r"""
 #include <cassert>
 namespace bmw { struct Parcel { unsigned n; unsigned char* data; }; }
 enum { AA_SCREEN=210, AA_KEYS=211, CICAA_IN_REL=1, CICAA_IN_KEY=2 };
-static int g_live_disp=1,g_live_user=1,g_aa_polling=1,g_logs,g_cam_view,g_focus_left,g_park_want;
-static long g_cam_gone_ms,g_live_disp_ms,g_focus_left_ms;
+static int g_live_disp=1,g_live_user=1,g_aa_polling=1,g_logs,g_cam_view,g_focus_left,g_park_want,g_vis_shown;
+static long g_cam_gone_ms,g_live_disp_ms,g_focus_left_ms,g_opt_hide_ms;
+static int g_fs_on,g_auto_req;
+static int fs_active(){ return g_fs_on; }
+static void auto_request(int){ ++g_auto_req; }
 static long mono_ms(){ return 5000; }
 static void alog(const char*){}
 static void alog_val(const char*,unsigned){}
@@ -54,8 +57,16 @@ int main(){
     unsigned char f[]={0,210,0,1,0}; bmw::Parcel focus={5,f};
     onLegacyFocus(0,focus); assert(g_live_user); g_cam_view=0;
     f[4]=1; onLegacyFocus(0,focus); assert(g_live_user);
-    f[4]=0; onLegacyFocus(0,focus); assert(!g_live_user && g_focus_left);
+    f[4]=0; onLegacyFocus(0,focus); assert(!g_live_user && g_focus_left && g_auto_req==1);
     g_live_disp=0; f[4]=255; onLegacyFocus(0,focus); assert(g_live_user && !g_focus_left);
+    /* Split Screen: focus moving right to BMW pane keeps AA alive while visible */
+    g_live_disp=1; g_live_user=1; g_focus_left=0; g_park_want=0; g_fs_on=1; g_vis_shown=1;
+    f[4]=0; onLegacyFocus(0,focus); assert(g_live_user && !g_focus_left && !g_park_want);
+    g_fs_on=0; g_vis_shown=0;
+    /* Hold MENU cooldown: focus back within 2 s does not bounce back into AA */
+    g_live_disp=0; g_live_user=0; g_focus_left=1; g_opt_hide_ms=4500;
+    f[4]=255; onLegacyFocus(0,focus); assert(!g_live_user && g_focus_left);
+    g_opt_hide_ms=0;
     g_live_user=0; g_focus_left=1; onLegacyAction(0,p);
     assert(g_live_user && !g_focus_left && !calls);
     /* B0909 / some B1003: the key alone as a 4-byte big-endian uint32 */
