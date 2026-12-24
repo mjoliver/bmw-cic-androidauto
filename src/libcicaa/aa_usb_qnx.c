@@ -314,6 +314,8 @@ static int t_recv(void *ctx, unsigned char *b, int n, int timeout_ms)
     return (int)got;
 }
 
+/* Is the phone of the dead link still listed, in the configuration it hung in? A replugged one that io-usb
+ * noticed is gone or back in another configuration. */
 static void aa_usb_mark_removed(void)
 {
     g_removed = 1;
@@ -328,8 +330,6 @@ static void aa_usb_mark_removed(void)
 }
 int aa_usb_removed(void) { return g_removed; }
 
-/* Is the phone of the dead link still listed, in the configuration it hung in? A replugged one that io-usb
- * noticed is gone or back in another configuration. */
 static int still_dead(void)
 {
     int i, t, has = 0;
