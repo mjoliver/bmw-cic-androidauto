@@ -236,7 +236,7 @@ static long g_live_disp_ms = 0;
 static int g_has_vis_event = 0, g_vis_shown = 0;
 static int g_page_open_pending = 0, g_page_open_tries = 0;
 static long g_page_open_ms = 0;
-enum { PAGE_OPEN_RETRY_MS = 1000, PAGE_OPEN_MAX_TRIES = 20 };
+enum { PAGE_OPEN_RETRY_MS = 250, PAGE_OPEN_MAX_TRIES = 40 };
 static void page_open_disarm() { g_page_open_pending = 0; g_page_open_tries = 0; g_page_open_ms = 0; }
 static void page_open_arm() {
     if (!g_has_vis_event) return;
@@ -3078,19 +3078,21 @@ static int ccs_hook(void* self, void* msg) {
         unsigned v = iba_b0909() ? 0x1b4U : 0x7cU;
         const int* p = (const int*)((const char*)self + v);
         int state = p[3];                                  /* 0 up, 1 down, 2 held, 3 unchanged */
+        int tilt  = p[4];
         int group = p[5];                                  /* 0x1e = knob push; hardkeys != 0x1e */
-        int mask  = p[6];                                  /* 0x01 = MENU hardkey */
-        if (g_logs && group != 0x1e && state != 3) {
-            static int ccs_logs = 0;
-            if (ccs_logs < 24) {
-                char b[96]; unsigned n = put_str(b, 0, "CCS btn group=");
+        int mask  = p[6];                                  /* 0x01 = MENU hardkey (or group == 1 on CCC ZBE1) */
+        if (g_logs && state != 3) {
+            static int ccs_logs = 0, ccs_knob_logs = 0;
+            if ((group != 0x1e && ccs_logs < 48) || (group == 0x1e && ccs_knob_logs < 8)) {
+                char b[112]; unsigned n = put_str(b, 0, "CCS btn group=");
                 n = put_int(b, n, group); n = put_str(b, n, " mask=");
-                n = put_int(b, n, mask); n = put_str(b, n, " state=");
+                n = put_int(b, n, mask); n = put_str(b, n, " tilt=");
+                n = put_int(b, n, tilt); n = put_str(b, n, " state=");
                 n = put_int(b, n, state); b[n] = 0; alog(b);
-                ++ccs_logs;
+                if (group == 0x1e) ++ccs_knob_logs; else ++ccs_logs;
             }
         }
-        if (group != 0x1e && (mask & 1) && state != 3) {
+        if (group != 0x1e && (group == 1 || (mask & 1)) && state != 3) {
             if (state == 1) {
                 if (!g_ccs_menu_down) {
                     g_ccs_menu_down = 1;
@@ -3168,7 +3170,7 @@ typedef int (*PeerSizeFn)(void*);
 typedef void (*BmpAlphaFn)(void*, unsigned);
 typedef void (*FreezeFn)(void*, int);
 static int fs_hooked() { return g_fs.vt != 0; }
-static int fs_active() { return g_fs.on != 0; }
+static int fs_active() { return g_fs.on && file_exists(AAP_SPLIT_ON); }
 static int fs_pictures(void* self, unsigned char** out) {
     if (!g_fs.bmp_vptr || !fs_hooked() || !self) return 0;
     int size = ((PeerSizeFn)g_fs.vt[FS_SIZE_SLOT])(self);
@@ -3288,7 +3290,7 @@ static void fs_set(int on) {
     g_app->setProperty(FS_PAGE, TUI_PROP_FULLSCREEN, p);
 }
 static void fs_request(int on) {
-    if (on && !g_fs.looked) fs_lookup();
+    if (on && file_exists(AAP_SPLIT_ON) && !g_fs.looked) fs_lookup();
     if (!g_app) return;
     if (on) g_fs.on = 1;
     fs_set(on);
@@ -3344,9 +3346,9 @@ static int bar_hide() {
     return 1;
 }
 static void fs_visible(int vis) {
-    if (vis == 1 && !g_fs.on && g_aa_polling && file_exists(AAP_SPLIT_ON)) {
+    if (vis == 1 && !g_fs.on && g_aa_polling) {
         fs_request(1);
-        g_bar_back = 1;
+        if (file_exists(AAP_SPLIT_ON)) g_bar_back = 1;
     } else if (vis == 0 && g_fs.on) {
         fs_request(0);
     }
@@ -3354,7 +3356,7 @@ static void fs_visible(int vis) {
 static void split_bar_tick() {
     static int step = 0;
     static long at = 0;
-    if (!g_fs.on) { step = 0; g_bar_back = 0; return; }
+    if (!fs_active()) { step = 0; g_bar_back = 0; return; }
     long now = mono_ms();
     if (g_bar.set && g_vis_shown && g_live_disp && g_live_user && bar_hide()) g_bar_back = 1;
     if (g_bar_back) {
