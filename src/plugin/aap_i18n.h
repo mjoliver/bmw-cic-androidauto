@@ -152,6 +152,9 @@ static const char* const kAapTexts[] = {
  AAP_ROW("Wireless Mode", "Modo inalámbrico", "Kabellos-Modus", "Mode sans fil", "Modalità wireless", "Draadloze modus", "Modo sem fios", "Tryb bezprzewodowy"),
  AAP_ROW("Now Playing", "Sonando", "Läuft gerade", "En lecture", "In riproduzione", "Nu speelt", "A reproduzir", "Teraz gra"),
  AAP_ROW("Reconnect to apply", "Reconecta para aplicar", "Neu verbinden zum Anwenden", "Reconnectez pour appliquer", "Riconnetti per applicare", "Opnieuw verbinden om toe te passen", "Volte a ligar para aplicar", "Połącz ponownie, aby zastosować"),
+ AAP_ROW("GPS Source", "Origen GPS", "GPS-Quelle", "Source GPS", "Sorgente GPS", "GPS-bron", "Fonte GPS", "Źródło GPS"),
+ AAP_ROW("Phone GPS", "GPS móvil", "Telefon-GPS", "GPS tél.", "GPS tel.", "Telefoon-GPS", "GPS tel.", "GPS telefonu"),
+ AAP_ROW("Car GPS", "GPS coche", "Fahrzeug-GPS", "GPS voiture", "GPS auto", "Auto-GPS", "GPS carro", "GPS auta"),
 };
 
 #undef AAP_ROW

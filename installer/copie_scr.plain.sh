@@ -538,7 +538,7 @@ for N in keymap vlead_ms video driver gps dra300_ms dra300_packs maxfps daynight
  done
  if [ -z "$F" ]; then
   case "$N" in
-  daynight|boost) [ -f "$DIR/$N.txt" ] && echo "SETTING_KEPT $N.txt (in-car setting preserved)";;
+  daynight|boost|gps) [ -f "$DIR/$N.txt" ] && echo "SETTING_KEPT $N.txt (in-car setting preserved)";;
   *) [ -f "$DIR/$N.txt" ] && { rm -f "$DIR/$N.txt"; echo "SETTING_REMOVED $N.txt (not on stick -> built-in default)"; };;
   esac
   continue
@@ -610,6 +610,12 @@ settings_check() {
  [ -f "$DIR/maxfps.txt" ] && read MFPS < "$DIR/maxfps.txt"
  echo "max_fps=$MFPS"
  if [ -f "$DIR/split.on" ]; then echo "split_screen=on"; else echo "split_screen=off"; fi
+ GPSS=car
+ if [ -f "$DIR/gps.txt" ]; then
+  read GPSV < "$DIR/gps.txt"
+  case "$GPSV" in o*|O*) GPSS=phone;; esac
+ fi
+ echo "gps_source=$GPSS"
  CT=
  for C in /opt/bin/codingtool /mnt/EFS_RO/opt/bin/codingtool; do [ -x "$C" ] && { CT=$C; break; }; done
  RH=unknown

@@ -177,7 +177,7 @@ static void *worker(void *arg)
         g_aa_lost = 0;
         for (tries = 0; tries < 2; ++tries) {
             g_aa_stale_frames = 0;
-            if (aa_usb_open(lg, st, 30, &t) != 0) {
+            if (aa_usb_open(lg, st, tries == 0 ? 30 : 10, &t) != 0) {
                 snprintf(g_result, sizeof g_result, "no Android Auto phone detected");
                 st("No phone");
                 aa_usb_close();
@@ -185,13 +185,20 @@ static void *worker(void *arg)
             }
             stage = aa_session(&t, &pki, lg, st, sum, sizeof sum);
             snprintf(g_result, sizeof g_result, "stage %d/7: %s", stage, sum);
+            /* Physical unplug (USB REMOVE) -> exit immediately so Carmine L1 hands back to BMW UI (<0.5 s). */
+            if (aa_usb_removed()) {
+                lg("USB device removed -> ending session immediately");
+                g_aa_lost = 0;
+                st("Session ended");
+                aa_usb_close();
+                break;
+            }
             /* V61 (issue 45 / #150): either the phone answered version with stale encrypted
-               frames from an earlier broken session, or an active stage-7 session just dropped
-               on a USB bulk-IN transport error. Reset USB immediately instead of burning two
-               reconnect cycles (~60 s -> ~10 s recovery, including wireless dongles). */
+               frames from an earlier broken session, or an active stage-7 session dropped on
+               a bulk-IN error while the phone/dongle is STILL attached. Reset USB and retry. */
             if (tries == 0 && ((stage == 1 && g_aa_stale_frames > 0) || (stage >= 7 && g_aa_lost && g_aa_usb_err))) {
                 lg("V61 %s (stale=%d usb_err=%d) -> USB reset, retry",
-                   g_aa_usb_err ? "USB bulk drop during active session" : "phone stuck in an old session",
+                   g_aa_usb_err ? "USB bulk drop while still attached" : "phone stuck in an old session",
                    g_aa_stale_frames, g_aa_usb_err);
                 st("AA: resetting the phone's USB");
                 aa_usb_reset();

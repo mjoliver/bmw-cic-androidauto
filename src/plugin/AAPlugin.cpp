@@ -1950,7 +1950,7 @@ static void aa_poll_body() {
     bool picture = false; unsigned picture_ms = 0;
     while (app && !g_poll_quit) {
         struct timespec delay = {0, 50000000};
-        for (int i = 0; i < 20 && !g_poll_quit; ++i) nanosleep(&delay, 0);
+        for (int i = 0; i < 20 && !g_poll_quit && g_aa_busy(); ++i) nanosleep(&delay, 0);
         if (g_poll_quit) break;
         if (!g_aa_busy()) break;
         daynight_tick();
@@ -2117,6 +2117,14 @@ static void ui_kv(bmw::PluginApp* app, unsigned model, const char* key, const ch
     b[n] = 0;
     ui(app, model, b);
 }
+static int gps_is_phone() {
+    int f = open(AAP_GPS_TXT, O_RDONLY);
+    if (f < 0) return 0;
+    char b[16]; int n = read(f, b, sizeof b - 1); close(f);
+    int i = 0;
+    while (i < n && (b[i] == ' ' || b[i] == '\t' || b[i] == '\r' || b[i] == '\n')) ++i;
+    return i + 1 < n && (b[i] == 'o' || b[i] == 'O') && (b[i + 1] == 'f' || b[i + 1] == 'F');
+}
 static void settings_refresh(bmw::PluginApp* app) {
     int dn = daynight_cfg_mode();
     const char* dn_val = dn == 2 ? "Car Sensor" : dn == 1 ? "Always Night" : dn == 0 ? "Always Day" : "Auto (Phone)";
@@ -2129,6 +2137,7 @@ static void settings_refresh(bmw::PluginApp* app) {
     ui_kv(app, MODEL_SET_VOICE, "Voice Mix", file_exists(AAP_NOSVS_ON) ? "ON" : "OFF");
     ui_kv(app, MODEL_SET_SHARP, "Sharp Text", file_exists(AAP_LIMRANGE_ON) ? "ON" : "OFF");
     ui_kv(app, MODEL_SET_WIRELESS, "Wireless Mode", file_exists(AAP_WIRELESS_ON) ? "ON" : "OFF");
+    ui_kv(app, MODEL_SET_GPS, "GPS Source", gps_is_phone() ? "Phone GPS" : "Car GPS");
     ui(app, MODEL_SET_BACK, "Back");
 }
 static void status_line(bmw::PluginApp* app) {
@@ -2271,6 +2280,13 @@ static bool onSetSharp(void* obj, const bmw::Parcel&) {
 }
 static bool onSetWireless(void* obj, const bmw::Parcel&) {
     toggle_flag_file(AAP_WIRELESS_ON);
+    status_line(static_cast<bmw::PluginApp*>(obj));
+    return true;
+}
+static bool onSetGps(void* obj, const bmw::Parcel&) {
+    if (gps_is_phone()) unlink(AAP_GPS_TXT);
+    else put_file(AAP_GPS_TXT, "off\n");
+    if (g_aa_polling) g_reconnect_hint = 1;
     status_line(static_cast<bmw::PluginApp*>(obj));
     return true;
 }
@@ -2579,6 +2595,7 @@ enum { AA_KEY_HOME = 3, AA_KEY_CALL = 5, AA_KEY_MEDIA = 65537, AA_KEY_NAVIGATION
 typedef int (*HkKeyFn)(void*, unsigned, int, int, int*);
 static unsigned long g_tk_orig = 0, * g_tk_slot = 0, g_tk_get_appmgr = 0, g_tk_appmgr_vptr = 0;
 static int g_tk_appmgr_ok = 0, g_home_held = 0, g_menu_swallowed = 0, g_opt_held = 0;
+static unsigned long g_menu_down_ms = 0;
 static unsigned g_ui_key_held = 0;       /* held: 1 NAV, 2 MEDIA, 4 TEL */
 static int tui_code_ptr(unsigned long a) {
 #ifdef __SH__
@@ -2595,7 +2612,7 @@ static void tui_keys_release(const char* why) {
     if (g_ui_key_held & 1u) aa_key(AA_KEY_NAVIGATION, 0);
     if (g_ui_key_held & 2u) aa_key(AA_KEY_MEDIA, 0);
     if (g_ui_key_held & 4u) aa_key(AA_KEY_CALL, 0);
-    g_menu_swallowed = 0; g_opt_held = 0; g_ui_key_held = 0;
+    g_menu_swallowed = 0; g_menu_down_ms = 0; g_opt_held = 0; g_ui_key_held = 0;
 }
 static int hk_key_hook(void* self, unsigned key, int pressed, int is_long, int* steps) {
     unsigned k = key & 0xffffu;
@@ -2603,10 +2620,16 @@ static int hk_key_hook(void* self, unsigned key, int pressed, int is_long, int* 
     if (k == CIC_KEY_MENU && g_tk_appmgr_ok) {
         if (pressed) {
             if (active) {
-                g_menu_swallowed = 1;
-                if (!g_home_held) {
-                    int rc = aa_key(AA_KEY_HOME, 1);
-                    if (rc == 0) { g_home_held = 1; alog("KEY menu -> AA Home down"); } else alog_val("KEY menu down not taken, rc", rc);
+                if (is_long) {
+                    /* Hold MENU (~0.8 s) acts as OPTION for CCC-controller retrofits: hides AA to plugin page. */
+                    tui_keys_release("KEY menu long");
+                    g_live_user = 0; g_opt_page = 1;
+                    alog("KEY menu long -> AA page (picture hidden, AA keeps running)");
+                    return 1;
+                }
+                if (!g_menu_swallowed) {
+                    g_menu_swallowed = 1;
+                    g_menu_down_ms = (unsigned long)mono_ms();
                 }
                 return 1;
             } else if (g_aa_polling && !g_cam_view) {
@@ -2616,9 +2639,19 @@ static int hk_key_hook(void* self, unsigned key, int pressed, int is_long, int* 
         } else {
             if (!active) { g_quick_hold_ms = 0; g_quick_hold_fired = 0; }
             if (g_home_held || g_menu_swallowed) {
+                unsigned long held = g_menu_down_ms ? (unsigned long)mono_ms() - g_menu_down_ms : 0UL;
                 int was = g_home_held;
-                g_home_held = 0; g_menu_swallowed = 0;
+                g_home_held = 0; g_menu_swallowed = 0; g_menu_down_ms = 0;
                 if (was) alog_val("KEY menu -> AA Home up, rc", aa_key(AA_KEY_HOME, 0));
+                else if (held >= 800UL) {
+                    tui_keys_release("KEY menu hold");
+                    g_live_user = 0; g_opt_page = 1;
+                    alog("KEY menu hold -> AA page (picture hidden, AA keeps running)");
+                } else {
+                    int rc = aa_key(AA_KEY_HOME, 1);
+                    if (rc == 0) aa_key(AA_KEY_HOME, 0);
+                    alog_val("KEY menu tap -> AA Home, rc", rc);
+                }
                 return 1;
             }
         }
@@ -2764,15 +2797,20 @@ static int dn_hook(void* self, void* msg) {
     int op = *((const unsigned char*)msg + 8);
     int rc = ((MsgHandler)g_dn_orig)(self, msg);           /* CIC first, unchanged */
     if (op == 12 && rc == 1) {
+        static int last_logged = -999;
         int valid = *(const int*)((const char*)self + 0x64);
         int raw = *(const int*)((const char*)self + 0x7c); /* 1 = day, 2 = night */
+        if (valid && raw != last_logged) {
+            last_logged = raw;
+            alog_val("daynight car: hook raw", raw);
+        }
         if (valid && (raw == 1 || raw == 2)) g_dn_hook_val = (raw == 2) ? 1 : 0;
     }
     return rc;
 }
 static void dn_install(void* self) {
     unsigned long* vt = self ? (unsigned long*)dlsym(self, kDayNightVtable) : 0;
-    if (!vt || ((unsigned long)vt & 3UL)) return;
+    if (!vt || ((unsigned long)vt & 3UL)) { alog("daynight car: CDayNight_ChangeOver vtable missing"); return; }
     if (!g_dn_prop) {
         static const struct { const IbaXlat* xlat; unsigned long getter, off; } kDn[] = {
             {0,        0x08cc72e8U, 0x320cU},              /* 9283417A E9x C1A */
@@ -2784,11 +2822,13 @@ static void dn_install(void* self) {
             if (pr->xlat != kDn[i].xlat || !tui_code_ptr(kDn[i].getter)) continue;
             typedef void* (*GetVehicle)(int);
             char* veh = (char*)((GetVehicle)kDn[i].getter)(0);
-            if (!veh) break;
+            if (!veh) { alog("daynight car: CPxyVehicle getter returned 0"); break; }
             unsigned long prop = (unsigned long)veh + kDn[i].off;
             if (*(unsigned long*)prop == (unsigned long)(vt + 2)) {
                 g_dn_prop = prop;
-                alog("daynight car: direct CPxyVehicle property verified");
+                alog_val("daynight car: direct CPxyVehicle verified, raw", *(volatile int*)(prop + 0x7c));
+            } else {
+                alog("daynight car: direct CPxyVehicle vptr mismatch");
             }
             break;
         }
@@ -2799,6 +2839,8 @@ static void dn_install(void* self) {
         if (tui_code_ptr(fn) && dn_code_ok((const unsigned short*)fn)) {
             g_dn_orig = fn; g_dn_slot = slot; *slot = (unsigned long)&dn_hook;
             alog("daynight car: CDayNight_ChangeOver listener installed");
+        } else {
+            alog("daynight car: CDayNight_ChangeOver listener code check failed");
         }
     }
 }
@@ -3079,6 +3121,7 @@ static bool hmi_action(unsigned id, void* app, const bmw::Parcel& p) {
     case ACTION_SET_VOICE: return onSetVoice(app, p);
     case ACTION_SET_SHARP: return onSetSharp(app, p);
     case ACTION_SET_WIRELESS: return onSetWireless(app, p);
+    case ACTION_SET_GPS: return onSetGps(app, p);
     default: return false;
     }
 }

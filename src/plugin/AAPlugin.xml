@@ -18,6 +18,7 @@
       <raAction id="196" />
       <raAction id="197" />
       <raAction id="198" />
+      <raAction id="199" />
     </actions>
     <models>
       <raBoolModel id="246" value="FALSE" />
@@ -38,6 +39,7 @@
       <raDataModel id="254" />
       <raDataModel id="255" />
       <raDataModel id="256" />
+      <raDataModel id="257" />
       <raDataRequestModel id="230" modelType="vehicle.location" />
       <raDataRequestModel id="231" modelType="mmi.language" />
     </models>
@@ -62,6 +64,7 @@
           <button id="25" action="196" text="Voice Mix" model="253" />
           <button id="26" action="197" text="Sharp Text" model="254" />
           <button id="27" action="198" text="Wireless Mode" model="255" />
+          <button id="29" action="199" text="GPS Source" model="257" />
           <button id="28" action="3" text="Back" model="256" />
         </components>
       </hmiState>

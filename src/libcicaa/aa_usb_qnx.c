@@ -41,6 +41,13 @@ static unsigned mono_ms(void)
     return (unsigned)(t.tv_sec * 1000u + t.tv_nsec / 1000000u);
 }
 
+static struct usbd_connection *g_conn;
+static struct usbd_device *g_acc;
+static struct usbd_pipe *g_pin, *g_pout;
+static struct usbd_urb *g_urb_in, *g_urb_out;
+static unsigned char *g_bin, *g_bout;
+static void aa_usb_mark_removed(void);
+
 static void ins(struct usbd_connection *c, usbd_device_instance_t *in)
 {
     (void)c;
@@ -55,7 +62,7 @@ static void ins(struct usbd_connection *c, usbd_device_instance_t *in)
 }
 static void rem(struct usbd_connection *c, usbd_device_instance_t *in)
 {
-    int i;
+    int i, was_acc = 0;
     (void)c;
     pthread_mutex_lock(&g_mx);
     for (i = 0; i < g_ninst; ++i)
@@ -65,16 +72,13 @@ static void rem(struct usbd_connection *c, usbd_device_instance_t *in)
         }
     if (g_dead && g_dead_inst.path == in->path && g_dead_inst.devno == in->devno)
         g_dead = 0;              /* io-usb still reports: it is alive, no restart needed */
+    if (g_acc && g_acc_inst.path == in->path && g_acc_inst.devno == in->devno)
+        was_acc = 1;
     ++g_gen;
     pthread_mutex_unlock(&g_mx);
-    if (LG) LG("USB REMOVE path=%d devno=%d", in->path, in->devno);
+    if (was_acc) aa_usb_mark_removed();
+    if (LG) LG("USB REMOVE path=%d devno=%d%s", in->path, in->devno, was_acc ? " (active accessory)" : "");
 }
-
-static struct usbd_connection *g_conn;
-static struct usbd_device *g_acc;
-static struct usbd_pipe *g_pin, *g_pout;
-static struct usbd_urb *g_urb_in, *g_urb_out;
-static unsigned char *g_bin, *g_bout;
 
 static int ctl(struct usbd_device *dev, struct usbd_pipe *p, int dir_in, int req, int val, int idx,
                void *data, int len)
@@ -168,6 +172,7 @@ static int open_accessory(usbd_device_instance_t *in)
     LG("ACC attach rc=%d", rc);
     if (rc) return -1;
     g_acc_inst = *in;
+    g_removed = 0;
     g_last_in = mono_ms();
     usbd_interface_descriptor(g_acc, (_uint8)in->config, (_uint8)in->iface, (_uint8)in->alternate, &root);
     for (i = 0; (d = usbd_parse_descriptors(g_acc, root, USB_DESC_ENDPOINT, i, &node)) != 0; ++i) {
@@ -192,6 +197,7 @@ typedef struct { pthread_mutex_t m; pthread_cond_t c; volatile int done; } xw_t;
 static xw_t g_wout = {PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, 0};
 static xw_t g_win = {PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, 0};
 static int g_in_pending = 0;
+static volatile int g_removed = 0;
 static unsigned g_rem_off, g_rem_len;
 
 static void xfer_cb(struct usbd_urb *u, struct usbd_pipe *p, void *h)
@@ -238,13 +244,14 @@ static int t_send(void *ctx, const unsigned char *b, int n)
     _uint32 st = 0, got = 0;
     int rc;
     (void)ctx;
-    if (n > 16384 + 64) return -1;
+    if (g_removed || n > 16384 + 64) return -1;
     memcpy(g_bout, b, n);
     g_wout.done = 0;
     usbd_setup_bulk(g_urb_out, URB_DIR_OUT, g_bout, n);
     rc = usbd_io(g_urb_out, g_pout, xfer_cb, &g_wout, USBD_TIME_INFINITY);
     if (rc) { LG("USB bulk out submit rc=%d", rc); return -1; }
     if (!xw_wait(&g_wout, 5000)) {
+        if (g_removed) return -1;
         if (mono_ms() - g_last_in >= DEAD_MS) {
             int first;
             pthread_mutex_lock(&g_mx);
@@ -261,6 +268,7 @@ static int t_send(void *ctx, const unsigned char *b, int n)
         xw_wait(&g_wout, 500);
         return -1;
     }
+    if (g_removed) return -1;
     usbd_urb_status(g_urb_out, &st, &got);
     if ((st & USBD_URB_STATUS_MASK) != USBD_STATUS_CMP) { LG("USB bulk out st=0x%08x", (unsigned)st); return -1; }
     return (int)got;
@@ -284,6 +292,7 @@ static int t_recv(void *ctx, unsigned char *b, int n, int timeout_ms)
     _uint32 st = 0, got = 0;
     int live = timeout_ms > 0 && timeout_ms <= 5;
     (void)ctx;
+    if (g_removed) return -1;
     if (g_rem_len) {
         int k = (int)g_rem_len < n ? (int)g_rem_len : n;
         memcpy(b, g_bin + g_rem_off, k); g_rem_off += k; g_rem_len -= k;
@@ -291,7 +300,8 @@ static int t_recv(void *ctx, unsigned char *b, int n, int timeout_ms)
         return k;
     }
     if (post_in()) return -1;
-    if (!xw_wait(&g_win, timeout_ms)) return 0;     /* still pending: keep it */
+    if (!xw_wait(&g_win, timeout_ms)) return g_removed ? -1 : 0;     /* still pending: keep it */
+    if (g_removed) return -1;
     g_in_pending = 0;
     g_last_in = mono_ms();
     usbd_urb_status(g_urb_in, &st, &got);
@@ -303,6 +313,20 @@ static int t_recv(void *ctx, unsigned char *b, int n, int timeout_ms)
     if (live && got && !g_rem_len) (void)post_in();
     return (int)got;
 }
+
+static void aa_usb_mark_removed(void)
+{
+    g_removed = 1;
+    pthread_mutex_lock(&g_win.m);
+    g_win.done = 1;
+    pthread_cond_broadcast(&g_win.c);
+    pthread_mutex_unlock(&g_win.m);
+    pthread_mutex_lock(&g_wout.m);
+    g_wout.done = 1;
+    pthread_cond_broadcast(&g_wout.c);
+    pthread_mutex_unlock(&g_wout.m);
+}
+int aa_usb_removed(void) { return g_removed; }
 
 /* Is the phone of the dead link still listed, in the configuration it hung in? A replugged one that io-usb
  * noticed is gone or back in another configuration. */
@@ -352,6 +376,7 @@ int aa_usb_open(aa_log_fn lg, aa_status_fn st, int wait_s, aa_transport_t *t)
     usbd_device_instance_t in;
     int rc, s, switched = 0;
     LG = lg;
+    g_removed = 0;
     take_bus();   /* the autoconnect watcher's connection is closed here, never reused */
     if (g_conn && dead_restart() != 0) return -1;
     memset(&cp, 0, sizeof cp);

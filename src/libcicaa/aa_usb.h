@@ -6,4 +6,5 @@ int aa_usb_open(aa_log_fn lg, aa_status_fn st, int wait_s, aa_transport_t *t);
 void aa_usb_wake_input(void);
 void aa_usb_close(void);
 int aa_usb_reset(void);
+int aa_usb_removed(void);
 #endif

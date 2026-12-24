@@ -149,6 +149,7 @@ static void* aap_create(bmw::IDispatcher& dispatcher, const char* name,
     install<ACTION_SET_VOICE>(app);
     install<ACTION_SET_SHARP>(app);
     install<ACTION_SET_WIRELESS>(app);
+    install<ACTION_SET_GPS>(app);
     g_app = app; g_quit = 0;
     g_hmi_tid = pthread_self();
     g_pu = capture_pu();
