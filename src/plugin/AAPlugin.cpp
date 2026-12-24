@@ -1399,7 +1399,7 @@ static void dsess_apply() {
     if (g_quick_resume_want) {
         g_quick_resume_want = 0;
         if (g_app && g_aa_polling && !g_live_disp && !g_cam_view) {
-            alog("quick-hold (1.2 s): resuming parked AA");
+            alog("quick-hold (MENU): resuming parked AA");
             connect_aa(g_app, 0);
         }
     }
@@ -1628,6 +1628,8 @@ struct AutoWatch {
     }
 };
 static volatile int g_ptt_state = 0;
+static volatile unsigned long g_menu_down_ms = 0;
+static volatile int g_menu_swallowed = 0, g_menu_hold_fired = 0;
 
 static int g_aux_tid = 0, g_aux_tid_ok = 0;
 static void* aux_thread(void*) {
@@ -1657,10 +1659,20 @@ static void* aux_thread(void*) {
         if (!g_aa_polling) shown_once = reclaim_armed = 0;
         if (want || !d || !g_aa_polling) g_ptt_at = 0;
         {
+            unsigned long now_ms = (unsigned long)mono_ms();
+            /* Inside AA: Hold MENU (~650 ms) fires immediately while still held -> AA page. */
+            unsigned long md = g_menu_down_ms;
+            if (md && g_menu_swallowed && !g_menu_hold_fired && d && !g_cam_view && now_ms - md >= 650UL) {
+                g_menu_hold_fired = 1;
+                g_live_user = 0;
+                g_opt_page = 1;
+                alog("KEY menu hold (650ms) -> AA page (immediate)");
+            }
+            /* Outside AA: Hold MENU (~700 ms) resumes parked AA immediately while still held. */
             unsigned long qh = g_quick_hold_ms;
             if (qh && !g_quick_hold_fired) {
                 if (!g_aa_polling || d || g_cam_view) g_quick_hold_ms = 0;
-                else if ((unsigned long)mono_ms() - qh >= 1200UL) {
+                else if (now_ms - qh >= 700UL) {
                     g_quick_hold_fired = 1;
                     g_quick_resume_want = 1;
                 }
@@ -1951,9 +1963,15 @@ static void aa_poll_body() {
     const unsigned long initial_flips = aal1_flips(); /* cumulative across reconnects */
     const int patch_ok = dsp_patch_ensure();
     bool picture = false; unsigned picture_ms = 0;
+    int last_want = -1;
     while (app && !g_poll_quit) {
         struct timespec delay = {0, 50000000};
-        for (int i = 0; i < 20 && !g_poll_quit && g_aa_busy(); ++i) nanosleep(&delay, 0);
+        for (int i = 0; i < 20 && !g_poll_quit && g_aa_busy(); ++i) {
+            nanosleep(&delay, 0);
+            int cur_proj = g_aa_proj ? g_aa_proj() : 1;
+            int cur_want = g_live_user && cur_proj;
+            if (last_want >= 0 && cur_want != last_want) break;
+        }
         if (g_poll_quit) break;
         if (!g_aa_busy()) break;
         daynight_tick();
@@ -1976,6 +1994,7 @@ static void aa_poll_body() {
             g_cam_resume = 0; g_live_user = 1; g_focus_left = 0; alog("camera guard: AA display started again");
         }
         int want = g_live_user && proj;
+        last_want = want;
         if (want && live_req && g_park_want) {                 /* fast switch: back */
             g_park_want = 0; alog("AA video -> show again (fast switch)"); auto_request(0);
         } else if (want && !live_req && live_video_ready()) {
@@ -2542,15 +2561,8 @@ static bool ptt_resolve(const unsigned short* code, unsigned base, unsigned& val
     return found;
 }
 static int ptt_hook(void* self, void* msg) {
-    if (((unsigned char*)msg)[8] != 12 || !g_live_disp || !g_aa_input || !g_aa_busy || !g_aa_busy()) {
-        int rc = ((MsgHandler)g_ptt_orig)(self, msg);
-        if (((unsigned char*)msg)[8] == 12 && rc == 1 && g_aa_polling && !g_live_disp && !g_cam_view) {
-            int v = *(const int*)((const char*)self + (g_ptt_orig == 0x088a72bcUL ? 0x1b4 : 124));
-            if (v == 1) { if (!g_quick_hold_ms) { g_quick_hold_ms = (unsigned long)mono_ms(); g_quick_hold_fired = 0; } }
-            else if (v == 0) { g_quick_hold_ms = 0; g_quick_hold_fired = 0; }
-        }
-        return rc;
-    }
+    if (((unsigned char*)msg)[8] != 12 || !g_live_disp || !g_aa_input || !g_aa_busy || !g_aa_busy())
+        return ((MsgHandler)g_ptt_orig)(self, msg);
     ((PttValid)g_ptt_valid)(self, 0);
     char* value = (char*)self + (g_ptt_orig == 0x088a72bcUL ? 0x1b4 : 124);
     if (!((PttDecode)g_ptt_dec)(msg, value, 3)) return 0;
@@ -2596,8 +2608,7 @@ enum { CIC_KEY_MENU = 1, CIC_KEY_OPTION = 3, CIC_KEY_MEDIA = 4, CIC_KEY_TEL = 6,
 enum { AA_KEY_HOME = 3, AA_KEY_CALL = 5, AA_KEY_MEDIA = 65537, AA_KEY_NAVIGATION = 65538 };
 typedef int (*HkKeyFn)(void*, unsigned, int, int, int*);
 static unsigned long g_tk_orig = 0, * g_tk_slot = 0, g_tk_get_appmgr = 0, g_tk_appmgr_vptr = 0;
-static int g_tk_appmgr_ok = 0, g_home_held = 0, g_menu_swallowed = 0, g_opt_held = 0;
-static unsigned long g_menu_down_ms = 0;
+static int g_tk_appmgr_ok = 0, g_home_held = 0, g_opt_held = 0;
 static unsigned g_ui_key_held = 0;       /* held: 1 NAV, 2 MEDIA, 4 TEL */
 static int tui_code_ptr(unsigned long a) {
 #ifdef __SH__
@@ -2614,7 +2625,7 @@ static void tui_keys_release(const char* why) {
     if (g_ui_key_held & 1u) aa_key(AA_KEY_NAVIGATION, 0);
     if (g_ui_key_held & 2u) aa_key(AA_KEY_MEDIA, 0);
     if (g_ui_key_held & 4u) aa_key(AA_KEY_CALL, 0);
-    g_menu_swallowed = 0; g_menu_down_ms = 0; g_opt_held = 0; g_ui_key_held = 0;
+    g_menu_swallowed = 0; g_menu_down_ms = 0; g_menu_hold_fired = 0; g_opt_held = 0; g_ui_key_held = 0;
 }
 static int hk_key_hook(void* self, unsigned key, int pressed, int is_long, int* steps) {
     unsigned k = key & 0xffffu;
@@ -2623,30 +2634,34 @@ static int hk_key_hook(void* self, unsigned key, int pressed, int is_long, int* 
         if (pressed) {
             if (active) {
                 if (is_long) {
-                    /* Hold MENU (~0.8 s) acts as OPTION for CCC-controller retrofits: hides AA to plugin page. */
-                    tui_keys_release("KEY menu long");
-                    g_live_user = 0; g_opt_page = 1;
-                    alog("KEY menu long -> AA page (picture hidden, AA keeps running)");
+                    /* Hold MENU (~0.65 s) acts as OPTION for CCC-controller retrofits: hides AA to plugin page. */
+                    if (!g_menu_hold_fired) {
+                        g_menu_hold_fired = 1;
+                        g_live_user = 0; g_opt_page = 1;
+                        alog("KEY menu long -> AA page (picture hidden, AA keeps running)");
+                    }
                     return 1;
                 }
                 if (!g_menu_swallowed) {
                     g_menu_swallowed = 1;
+                    g_menu_hold_fired = 0;
                     g_menu_down_ms = (unsigned long)mono_ms();
                 }
                 return 1;
             } else if (g_aa_polling && !g_cam_view) {
-                if (is_long) { g_quick_resume_want = 1; iba_queue(TASK_AUX); }
+                if (is_long) { g_quick_hold_fired = 1; g_quick_resume_want = 1; iba_queue(TASK_AUX); }
                 else if (!g_quick_hold_ms) { g_quick_hold_ms = (unsigned long)mono_ms(); g_quick_hold_fired = 0; }
             }
         } else {
             if (!active) { g_quick_hold_ms = 0; g_quick_hold_fired = 0; }
             if (g_home_held || g_menu_swallowed) {
                 unsigned long held = g_menu_down_ms ? (unsigned long)mono_ms() - g_menu_down_ms : 0UL;
-                int was = g_home_held;
-                g_home_held = 0; g_menu_swallowed = 0; g_menu_down_ms = 0;
+                int was = g_home_held, fired = g_menu_hold_fired;
+                g_home_held = 0; g_menu_swallowed = 0; g_menu_down_ms = 0; g_menu_hold_fired = 0;
                 if (was) alog_val("KEY menu -> AA Home up, rc", aa_key(AA_KEY_HOME, 0));
-                else if (held >= 800UL) {
-                    tui_keys_release("KEY menu hold");
+                else if (fired) {
+                    /* Already hid AA while held; consume release cleanly. */
+                } else if (held >= 650UL) {
                     g_live_user = 0; g_opt_page = 1;
                     alog("KEY menu hold -> AA page (picture hidden, AA keeps running)");
                 } else {
@@ -2944,6 +2959,85 @@ static void daynight_force_tick() {
     g_dn_sent = -1;
     daynight_tick();
 }
+/* ---- Global iDrive controller MENU hold observer (CPxyCentralControlSystem::CccsPushButton) ----
+ * Read-only vtable[8] observer (HmiMain runs first, unchanged). Lets Hold MENU (~0.7 s) jump
+ * straight back into parked AA from ANY BMW screen (Main Menu, Radio, Settings, etc.) without
+ * touching the Voice/PTT button (which paused music via BMW SVS). Rising-edge gated on !g_live_disp
+ * so holding MENU inside AA to hide it never immediately re-triggers a resume on the same hold. */
+static const char kCcsPushVtable[] = "_ZTVN24CPxyCentralControlSystem14CccsPushButtonE";
+static unsigned long* g_ccs_slot = 0;
+static unsigned long g_ccs_orig = 0;
+static volatile int g_ccs_menu_down = 0;
+static int ccs_code_ok(const unsigned short* code) {
+    for (unsigned i = 0; i + 2 <= 128; ++i)
+        if (code[i] == 0x880c && (code[i + 1] & 0xff00) == 0x8900) return 1;
+    return 0;
+}
+static int ccs_hook(void* self, void* msg) {
+    int op = *((const unsigned char*)msg + 8);
+    int rc = ((MsgHandler)g_ccs_orig)(self, msg);          /* CIC first, unchanged */
+    if (op == 12 && rc == 1) {
+        unsigned v = iba_b0909() ? 0x1b4U : 0x7cU;
+        const int* p = (const int*)((const char*)self + v);
+        int state = p[3];                                  /* 0 up, 1 down, 2 held, 3 unchanged */
+        int group = p[5];                                  /* 0x1e = knob push; hardkeys != 0x1e */
+        int mask  = p[6];                                  /* 0x01 = MENU hardkey */
+        if (g_logs && group != 0x1e && state != 3) {
+            static int ccs_logs = 0;
+            if (ccs_logs < 24) {
+                char b[96]; unsigned n = put_str(b, 0, "CCS btn group=");
+                n = put_int(b, n, group); n = put_str(b, n, " mask=");
+                n = put_int(b, n, mask); n = put_str(b, n, " state=");
+                n = put_int(b, n, state); b[n] = 0; alog(b);
+                ++ccs_logs;
+            }
+        }
+        if (group != 0x1e && (mask & 1) && state != 3) {
+            if (state == 1) {
+                if (!g_ccs_menu_down) {
+                    g_ccs_menu_down = 1;
+                    if (g_aa_polling && !g_live_disp && !g_cam_view) {
+                        g_quick_hold_ms = (unsigned long)mono_ms();
+                        g_quick_hold_fired = 0;
+                    }
+                }
+            } else if (state == 2) {
+                if (g_ccs_menu_down && g_quick_hold_ms && !g_quick_hold_fired &&
+                    g_aa_polling && !g_live_disp && !g_cam_view) {
+                    g_quick_hold_fired = 1;
+                    g_quick_resume_want = 1;
+                    iba_queue(TASK_AUX);
+                    alog("CCS MENU held -> resuming parked AA");
+                }
+            } else if (state == 0) {
+                g_ccs_menu_down = 0;
+                g_quick_hold_ms = 0;
+                g_quick_hold_fired = 0;
+            }
+        }
+    }
+    return rc;
+}
+static void ccs_install(void* self) {
+    if (g_ccs_slot) return;
+    unsigned long* vt = self ? (unsigned long*)dlsym(self, kCcsPushVtable) : 0;
+    unsigned long* slot = vt && !((unsigned long)vt & 3UL) ? vt + 8 : 0;
+    unsigned long fn = slot ? *slot : 0;
+    if (tui_code_ptr(fn) && ccs_code_ok((const unsigned short*)fn)) {
+        g_ccs_orig = fn; g_ccs_slot = slot; *slot = (unsigned long)&ccs_hook;
+        alog("keys ccs menu hook=1");
+    } else {
+        alog("keys ccs menu hook=0");
+    }
+}
+static void ccs_restore() {
+    if (g_ccs_slot) {
+        if (*g_ccs_slot == (unsigned long)&ccs_hook) *g_ccs_slot = g_ccs_orig;
+        g_ccs_slot = 0;
+    }
+    g_ccs_menu_down = 0;
+}
+
 static void keys_install() {
     iba_profile_select();                                  /* iba_a() needs the build profile */
     void* self = dlopen(0, 2);
@@ -2961,6 +3055,7 @@ static void keys_install() {
     ptt_install(self);
     roller_install(self);
     tui_key_install(self);
+    ccs_install(self);
     dn_install(self);
     g_dn_sent = -1;
 }
@@ -2978,7 +3073,9 @@ static void keys_restore() {
     }
     roller_restore();
     tui_key_restore();
+    ccs_restore();
     g_quick_hold_ms = 0; g_quick_hold_fired = 0; g_quick_resume_want = 0;
+    g_menu_down_ms = 0; g_menu_swallowed = 0; g_menu_hold_fired = 0;
 }
 
 /* bmw::PluginApp::addHandlerWithMap exists from the 2011 framework on (E9x 9283417A, E60,
