@@ -172,7 +172,6 @@ static int open_accessory(usbd_device_instance_t *in)
     LG("ACC attach rc=%d", rc);
     if (rc) return -1;
     g_acc_inst = *in;
-    g_removed = 0;
     g_last_in = mono_ms();
     usbd_interface_descriptor(g_acc, (_uint8)in->config, (_uint8)in->iface, (_uint8)in->alternate, &root);
     for (i = 0; (d = usbd_parse_descriptors(g_acc, root, USB_DESC_ENDPOINT, i, &node)) != 0; ++i) {
