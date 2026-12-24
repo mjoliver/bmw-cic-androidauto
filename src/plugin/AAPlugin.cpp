@@ -916,6 +916,7 @@ static void cam_tick() {
  * DSP session and the decoder keep running, so coming back is immediate (no IBA start, no new DSP session, no IDR). */
 /* g_park_want: defined above (key_dispatch hides AA at once) */
 /* (g_parked, g_park_drop: above cam_tick) */
+static int tui_go_cic_home(const char* why);
 static void park_tick(bmw::PluginApp* app) {
     if (g_park_drop) { g_park_drop = 0; g_parked = 0; g_park_want = 0; unlink(AAP_PARK_FLAG); return; }
     if (g_main_pending) {
@@ -924,8 +925,12 @@ static void park_tick(bmw::PluginApp* app) {
             g_main_pending = 0; alog("AA stopped: plugin page"); app->triggerEvent(EVENT_MAIN);
         }
     }
-    if (g_opt_page && g_parked && !g_live_disp) {        /* already hidden when OPTION came */
-        g_opt_page = 0; alog("KEY option: plugin page"); app->triggerEvent(EVENT_MAIN);
+    if (g_opt_page && g_parked && !g_live_disp) {        /* already hidden when OPTION/MENU came */
+        int mode = g_opt_page;
+        g_opt_page = 0; g_focus_left = 0; g_opt_hide_ms = mono_ms();
+        app->triggerEvent(EVENT_MAIN);
+        if (mode == 2) tui_go_cic_home("KEY menu hold -> BMW Main Menu");
+        else alog("KEY option: plugin page");
     }
     if (g_park_want == g_parked || !g_iba_mgr) return;
     if (g_park_want) {
@@ -935,7 +940,16 @@ static void park_tick(bmw::PluginApp* app) {
         menu_restore();
         g_parked = 1; g_live_disp = 0; g_vis_shown = 0; page_open_disarm();
         alog("fast switch: AA hidden, decoder keeps running");
-        if (g_opt_page) { g_opt_page = 0; g_focus_left = 0; g_opt_hide_ms = mono_ms(); alog("KEY option: plugin page"); app->triggerEvent(EVENT_MAIN); }
+        if (g_opt_page) {
+            int mode = g_opt_page;
+            g_opt_page = 0; g_focus_left = 0; g_opt_hide_ms = mono_ms();
+            app->triggerEvent(EVENT_MAIN);
+            if (mode == 2 && tui_go_cic_home("KEY menu hold -> BMW Main Menu")) {
+                /* Landed on BMW Root Main Menu; plugin stays ready on EVENT_MAIN. */
+            } else {
+                alog("KEY option: plugin page");
+            }
+        }
     } else {
         unlink(AAP_PARK_FLAG);
         menu_hide_for_video();
@@ -1685,15 +1699,15 @@ static void* aux_thread(void*) {
         if (want || !d || !g_aa_polling) g_ptt_at = 0;
         {
             unsigned long now_ms = (unsigned long)mono_ms();
-            /* Inside AA: Hold MENU (~650 ms) fires immediately while still held -> AA page. */
+            /* Inside AA: Hold MENU (~650 ms) fires immediately while still held -> BMW Main Menu. */
             unsigned long md = g_menu_down_ms;
             if (md && g_menu_swallowed && !g_menu_hold_fired && d && !g_cam_view && now_ms - md >= 650UL) {
                 g_menu_hold_fired = 1;
                 g_live_user = 0;
                 g_focus_left = 0;
                 g_opt_hide_ms = mono_ms();
-                g_opt_page = 1;
-                alog("KEY menu hold (650ms) -> AA page (immediate)");
+                g_opt_page = 2;
+                alog("KEY menu hold (650ms) -> BMW Main Menu (immediate)");
             }
             /* Outside AA: Hold MENU (~700 ms) resumes parked AA immediately while still held. */
             unsigned long qh = g_quick_hold_ms;
@@ -2638,12 +2652,32 @@ enum { AA_KEY_HOME = 3, AA_KEY_CALL = 5, AA_KEY_MEDIA = 65537, AA_KEY_NAVIGATION
 typedef int (*HkKeyFn)(void*, unsigned, int, int, int*);
 static unsigned long g_tk_orig = 0, * g_tk_slot = 0, g_tk_get_appmgr = 0, g_tk_appmgr_vptr = 0;
 static int g_tk_appmgr_ok = 0, g_home_held = 0, g_opt_held = 0;
+static volatile int g_right_swallowed = 0, g_right_split = 0;
 static unsigned g_ui_key_held = 0;       /* held: 1 NAV, 2 MEDIA, 4 TEL */
 static int tui_code_ptr(unsigned long a) {
 #ifdef __SH__
     if (a & 1UL) return 0;
 #endif
     return a >= 0x08000000UL && a < 0x0a000000UL;
+}
+static int tui_go_cic_home(const char* why) {
+    if (!g_tk_appmgr_ok || !g_tk_get_appmgr || !g_tk_appmgr_vptr) return 0;
+    typedef void* (*GetAppMgr)();
+    typedef void (*SetActiveApp)(void*, int);
+    void* mgr = ((GetAppMgr)g_tk_get_appmgr)();
+    if (!mgr || *(unsigned long*)mgr != g_tk_appmgr_vptr) {
+        alog("CIC Home aborted: appmgr vptr mismatch");
+        return 0;
+    }
+    const unsigned set_word = iba_b0909() ? 7u : 5u;
+    unsigned long fn = ((const unsigned long*)g_tk_appmgr_vptr)[set_word];
+    if (!tui_code_ptr(fn)) {
+        alog("CIC Home aborted: bad setActiveApp slot");
+        return 0;
+    }
+    alog(why);
+    ((SetActiveApp)fn)(mgr, CIC_APP_MAINMENU);
+    return 1;
 }
 static int aa_key(int code, int down) {
     if (!g_aa_input || !g_aa_busy || !g_aa_busy()) return -1;
@@ -2655,22 +2689,52 @@ static void tui_keys_release(const char* why) {
     if (g_ui_key_held & 2u) aa_key(AA_KEY_MEDIA, 0);
     if (g_ui_key_held & 4u) aa_key(AA_KEY_CALL, 0);
     g_menu_swallowed = 0; g_menu_down_ms = 0; g_menu_hold_fired = 0; g_opt_held = 0; g_ui_key_held = 0;
+    g_right_swallowed = 0; g_right_split = 0;
 }
 static int hk_key_hook(void* self, unsigned key, int pressed, int is_long, int* steps) {
     unsigned k = key & 0xffffu;
     int active = g_live_disp && !g_cam_view;
-    /* In Split Screen mode, Tilt Right (key 12) is not taken by TerminalUI so HmiMain moves focus
-       into BMW's right-hand Split Screen pane (tilt Left returns focus to AA). */
-    if (k == 12 && active && fs_active()) return 0;
+    /* In Split Screen mode:
+     *  - Quick tap Tilt Right (key 12) -> AA DPAD_RIGHT (flip Spotify <-> Maps).
+     *  - Hold Tilt Right (is_long) -> return 0 so HmiMain moves focus into BMW's right-hand
+     *    Split Screen pane (tilt Left returns focus back to AA). */
+    if (k == 12 && ((active && fs_active()) || g_right_swallowed || g_right_split)) {
+        if (pressed) {
+            if (is_long) {
+                g_right_swallowed = 0;
+                if (!g_right_split) {
+                    g_right_split = 1;
+                    alog("KEY right hold -> BMW split screen");
+                }
+                return 0;
+            }
+            g_right_split = 0;
+            g_right_swallowed = 1;
+            return 1;
+        } else {
+            if (g_right_split) {
+                g_right_split = 0;
+                g_right_swallowed = 0;
+                return 0;
+            }
+            if (g_right_swallowed) {
+                g_right_swallowed = 0;
+                int rc = aa_key(22, 1);
+                if (rc == 0) aa_key(22, 0);
+                alog_val("KEY right tap -> AA DPAD_RIGHT, rc", rc);
+                return 1;
+            }
+        }
+    }
     if (k == CIC_KEY_MENU && g_tk_appmgr_ok) {
         if (pressed) {
             if (active) {
                 if (is_long) {
-                    /* Hold MENU (~0.65 s) acts as OPTION for CCC-controller retrofits: hides AA to plugin page. */
+                    /* Hold MENU (~0.65 s): hides AA and jumps straight to BMW Root Main Menu. */
                     if (!g_menu_hold_fired) {
                         g_menu_hold_fired = 1;
-                        g_live_user = 0; g_focus_left = 0; g_opt_hide_ms = mono_ms(); g_opt_page = 1;
-                        alog("KEY menu long -> AA page (picture hidden, AA keeps running)");
+                        g_live_user = 0; g_focus_left = 0; g_opt_hide_ms = mono_ms(); g_opt_page = 2;
+                        alog("KEY menu long -> BMW Main Menu (picture hidden, AA keeps running)");
                     }
                     return 1;
                 }
@@ -2694,8 +2758,8 @@ static int hk_key_hook(void* self, unsigned key, int pressed, int is_long, int* 
                 else if (fired) {
                     /* Already hid AA while held; consume release cleanly. */
                 } else if (held >= 650UL) {
-                    g_live_user = 0; g_focus_left = 0; g_opt_hide_ms = mono_ms(); g_opt_page = 1;
-                    alog("KEY menu hold -> AA page (picture hidden, AA keeps running)");
+                    g_live_user = 0; g_focus_left = 0; g_opt_hide_ms = mono_ms(); g_opt_page = 2;
+                    alog("KEY menu hold -> BMW Main Menu (picture hidden, AA keeps running)");
                 } else {
                     int rc = aa_key(AA_KEY_HOME, 1);
                     if (rc == 0) aa_key(AA_KEY_HOME, 0);
