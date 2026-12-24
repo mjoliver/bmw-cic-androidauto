@@ -18,6 +18,7 @@
 #include <string.h>
 #include <stdlib.h>
 #include <fcntl.h>
+#include <errno.h>
 #include <unistd.h>
 #include <time.h>
 #include <sys/stat.h>
@@ -197,12 +198,19 @@ static void *worker(void *arg)
                frames from an earlier broken session, or an active stage-7 session dropped on
                a bulk-IN error while the phone/dongle is STILL attached. Reset USB and retry. */
             if (tries == 0 && ((stage == 1 && g_aa_stale_frames > 0) || (stage >= 7 && g_aa_lost && g_aa_usb_err))) {
+                int rrc;
                 lg("V61 %s (stale=%d usb_err=%d) -> USB reset, retry",
                    g_aa_usb_err ? "USB bulk drop while still attached" : "phone stuck in an old session",
                    g_aa_stale_frames, g_aa_usb_err);
                 st("AA: resetting the phone's USB");
-                aa_usb_reset();
+                rrc = aa_usb_reset();
                 aa_usb_close();
+                if (rrc == ENODEV || aa_usb_removed()) {
+                    lg("USB device gone on reset (rc=%d) -> ending session immediately", rrc);
+                    g_aa_lost = 0;
+                    st("Session ended");
+                    break;
+                }
                 sleep(2);
                 continue;
             }
