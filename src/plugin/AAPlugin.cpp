@@ -356,11 +356,16 @@ static bool onFocus(void*, const KeyMap& map) { key_sample(1, &map); return fals
  * Car 2026-12-18: a phone call took the focus, after hanging up the AA page was in front again but no focus
  * event came, so AA stayed hidden until Connect. Only the "resume" half is used here. */
 enum { AA_EVENT_VISIBLE = 11, AA_PARAM_VISIBLE = 23 };
+static void fs_visible(int vis);
+static void fs_off();
+static void fs_unhook();
+static void split_bar_tick();
 static void visible_event(int vis) {
     if (g_logs) alog_val("AA page visible (-1 not known)", vis);
     if (vis == 1) {
         g_vis_shown = 1;
         page_open_confirm("AA page open: confirmed visible");
+        fs_visible(1);
         if (g_cam_view || (g_cam_gone_ms && (unsigned long)(mono_ms() - g_cam_gone_ms) < 2000UL)) return;   /* camera guard's */
         if (g_focus_left && !g_live_disp && g_aa_polling) { g_focus_left = 0; g_live_user = 1; alog("AA page visible -> resume AA display"); }
         return;
@@ -368,6 +373,7 @@ static void visible_event(int vis) {
     if (vis == 0) {
         int was_shown = g_vis_shown;
         g_vis_shown = 0;
+        fs_visible(0);
         if (!was_shown) return;
         if (g_cam_view || (g_cam_gone_ms && (unsigned long)(mono_ms() - g_cam_gone_ms) < 2000UL)) return;
         if (g_live_disp && g_live_user && !g_park_want) {
@@ -906,6 +912,7 @@ static void park_tick(bmw::PluginApp* app) {
     if (g_park_want == g_parked || !g_iba_mgr) return;
     if (g_park_want) {
         if (!g_l1_shown) return;
+        fs_off();
         int fd = open(AAP_PARK_FLAG, O_WRONLY | O_CREAT | O_TRUNC, 0666); if (fd >= 0) close(fd);
         menu_restore();
         g_parked = 1; g_live_disp = 0; g_vis_shown = 0; page_open_disarm();
@@ -1737,7 +1744,7 @@ struct NativeBackend {
             page_open_arm();
         }
         else if (g_live_disp && (str_eq(s, "Stopped.") || str_eq(s, "Error; resources released.") || str_eq(s, "Stopping and releasing resources..."))) {
-            g_live_disp = 0; g_vis_shown = 0; page_open_disarm(); alog("display OFF");
+            g_live_disp = 0; g_vis_shown = 0; page_open_disarm(); fs_off(); alog("display OFF");
             if (g_live_user || g_opt_page) g_main_pending = 1;
             g_opt_page = 0;
         }
@@ -1769,6 +1776,7 @@ static void auto_tick(bmw::PluginApp* app) {
     menu_hold(mono_ms());
     park_tick(app);
     page_open_tick(app);
+    split_bar_tick();
     pthread_mutex_lock(g_auto_mtx);
     /* Also keep ticking while the camera view is on (cam_tick() watches it), while a
        park / unpark is pending, or while cold-start EVENT_OPEN_AA focus retry is active. */
@@ -3038,6 +3046,235 @@ static void ccs_restore() {
     g_ccs_menu_down = 0;
 }
 
+/* ---- OEM Split Screen (split.on): TERMINALUI_FULLSCREEN + transparent TUI side panels + status bar hide ----
+ * Ported from the CIC CarPlay port (cpl_hmi.cpp, popups.on / split screen). Completely inert when split.on is OFF.
+ * When split.on is ON:
+ *  1) Requests TERMINALUI_FULLSCREEN (property 13) on TerminalUI page 210 so BMW drops the [♪ Auto] left spine.
+ *  2) Hooks CPeerL6ToolTUIBackground (strictly verified against CPeerL6ToolBackground + CGfxBitmap + +0x24 thunks)
+ *     to set the 4 side-panel CGfxBitmaps to alpha 0 and delegate paint to base class -> transparent over L1.
+ *  3) Locates CHmiStatusbarController (verified signatures) to hide BMW's stray top status bar above AA and repaints
+ *     CPeerWindow via freeze(1)/freeze(0). BMW's native right-hand 480x480 Split Screen draws cleanly at x=800..1279. */
+enum { FS_PAGE = 210, TUI_PROP_FULLSCREEN = 13, FS_SIZE_SLOT = 25, FS_BMP_ALPHA = 9, FS_TOP2 = 61, FS_FREEZE = 81 };
+enum { FS_LAYOUT, FS_FREE, FS_LOAD, FS_ALPHA, FS_PAINT, FS_SLOTS };
+static const int kFsSlot[2][FS_SLOTS] = {{26, 27, 28, 31, 42}, {117, 118, 119, 101, 72}};
+static const int kFsSame[2][FS_SLOTS][2] = {{{23, 29}, {23, 29}, {23, 29}, {30, 32}, {41, 44}},
+                                            {{116, 120}, {116, 120}, {116, 120}, {100, 102}, {71, 73}}};
+struct FsState {
+    int on, looked;
+    unsigned long* vt;
+    long top2;
+    unsigned long orig[2][FS_SLOTS];
+    unsigned long base[FS_SLOTS];
+    unsigned long bmp_vptr;
+    void* hidden;
+    unsigned long freeze;
+};
+static FsState g_fs;
+static volatile int g_bar_back = 0;
+typedef void (*PeerFn)(void*, void*, void*, void*);
+typedef int (*PeerSizeFn)(void*);
+typedef void (*BmpAlphaFn)(void*, unsigned);
+typedef void (*FreezeFn)(void*, int);
+static int fs_hooked() { return g_fs.vt != 0; }
+static int fs_pictures(void* self, unsigned char** out) {
+    if (!g_fs.bmp_vptr || !fs_hooked() || !self) return 0;
+    int size = ((PeerSizeFn)g_fs.vt[FS_SIZE_SLOT])(self);
+    if (size < 0x400 || size > 0x4000) return 0;
+    const unsigned long* w = (const unsigned long*)self;
+    int at[4], n = 0;
+    for (int i = 0; i < size / 4; ++i) {
+        if (w[i] != g_fs.bmp_vptr) continue;
+        if (n == 4) { at[0] = at[1]; at[1] = at[2]; at[2] = at[3]; n = 3; }
+        at[n++] = i * 4;
+    }
+    int stride = n == 4 ? at[1] - at[0] : 0;
+    if (n != 4 || stride <= 0 || at[2] - at[1] != stride || at[3] - at[2] != stride || at[3] + stride > size) return 0;
+    for (int i = 0; i < 4; ++i) out[i] = (unsigned char*)self + at[i];
+    return 1;
+}
+static void fs_pictures_alpha(void* self, unsigned alpha) {
+    unsigned char* pic[4];
+    if (!fs_pictures(self, pic)) return;
+    for (int i = 0; i < 4; ++i) ((BmpAlphaFn)((*(unsigned long**)pic[i])[FS_BMP_ALPHA]))(pic[i], alpha);
+}
+static void fs_hide(void* self) {
+    if (!g_fs.on || self == g_fs.hidden) return;
+    fs_pictures_alpha(self, 0);
+    g_fs.hidden = self;
+}
+static void* fs_self(int part, void* obj) { return part ? (unsigned char*)obj + g_fs.top2 : obj; }
+static void fs_call(int i, int part, void* obj, void* a, void* b, void* c, int use_base) {
+    ((PeerFn)(use_base ? g_fs.base[i] : g_fs.orig[0][i]))(fs_self(part, obj), a, b, c);
+}
+static void fs_hook(int i, int part, void* obj, void* a, void* b, void* c) {
+    void* self = fs_self(part, obj);
+    switch (i) {
+    case FS_LAYOUT: fs_call(i, part, obj, a, b, c, 0); fs_hide(self); break;
+    case FS_LOAD:   fs_call(i, part, obj, a, b, c, file_exists(AAP_SPLIT_ON)); break;
+    case FS_ALPHA:
+        fs_call(i, part, obj, a, b, c, 0);
+        if (g_fs.on && self == g_fs.hidden) fs_pictures_alpha(self, 0);
+        break;
+    case FS_PAINT:  fs_hide(self); fs_call(i, part, obj, a, b, c, g_fs.on); break;
+    default:        fs_call(i, part, obj, a, b, c, 0);
+    }
+}
+#define FS_HOOK(name, i, part) static void name(void* o, void* a, void* b, void* c) { fs_hook(i, part, o, a, b, c); }
+FS_HOOK(fs_layout0, FS_LAYOUT, 0) FS_HOOK(fs_free0, FS_FREE, 0) FS_HOOK(fs_load0, FS_LOAD, 0)
+FS_HOOK(fs_alpha0, FS_ALPHA, 0) FS_HOOK(fs_paint0, FS_PAINT, 0)
+FS_HOOK(fs_layout1, FS_LAYOUT, 1) FS_HOOK(fs_free1, FS_FREE, 1) FS_HOOK(fs_load1, FS_LOAD, 1)
+FS_HOOK(fs_alpha1, FS_ALPHA, 1) FS_HOOK(fs_paint1, FS_PAINT, 1)
+#undef FS_HOOK
+static const unsigned long kFsHook[2][FS_SLOTS] = {
+    {(unsigned long)&fs_layout0, (unsigned long)&fs_free0, (unsigned long)&fs_load0, (unsigned long)&fs_alpha0, (unsigned long)&fs_paint0},
+    {(unsigned long)&fs_layout1, (unsigned long)&fs_free1, (unsigned long)&fs_load1, (unsigned long)&fs_alpha1, (unsigned long)&fs_paint1}
+};
+static unsigned long fs_got(unsigned long fn) {
+    const unsigned short* h = (const unsigned short*)fn;
+    for (int k = 0; k + 2 < 16; ++k) {
+        if ((h[k] >> 8) != 0xc7 || (h[k + 1] >> 8) != 0xdc || h[k + 2] != 0x3c0c) continue;
+        unsigned long a0 = fn + 2 * k, a1 = a0 + 2;
+        unsigned long r0 = (a0 & ~3UL) + 4 + (h[k] & 0xff) * 4;
+        return r0 + *(const unsigned long*)((a1 & ~3UL) + 4 + (h[k + 1] & 0xff) * 4);
+    }
+    return 0;
+}
+static unsigned long fs_thunk_target(unsigned long t, long top, unsigned long got) {
+    const unsigned short* h = (const unsigned short*)t;
+    if (h[0] != (0x7400 | (top & 0xff)) || (h[1] >> 8) != 0xd3 || h[2] != 0x33cc || h[3] != 0x432b) return 0;
+    unsigned long a = t + 2;
+    return got + *(const unsigned long*)((a & ~3UL) + 4 + (h[1] & 0xff) * 4);
+}
+static void fs_lookup() {
+    if (g_fs.looked) return;
+    g_fs.looked = 1;
+    void* self = dlopen(0, 2);
+    if (!self) return;
+    unsigned long* tui  = (unsigned long*)dlsym(self, "_ZTV24CPeerL6ToolTUIBackground");
+    unsigned long* base = (unsigned long*)dlsym(self, "_ZTV21CPeerL6ToolBackground");
+    unsigned long* bmp  = (unsigned long*)dlsym(self, "_ZTV10CGfxBitmap");
+    if (bmp && tui_code_ptr(bmp[2 + FS_BMP_ALPHA])) g_fs.bmp_vptr = (unsigned long)(bmp + 2);
+    int ok = tui && base;
+    long top2 = ok ? (long)tui[FS_TOP2] : 0;
+    ok = ok && top2 == (long)base[FS_TOP2] && top2 >= -128 && top2 < 0;
+    for (int part = 0; ok && part < 2; ++part)
+        for (int i = 0; ok && i < FS_SLOTS; ++i) {
+            int k = kFsSlot[part][i], s0 = kFsSame[part][i][0], s1 = kFsSame[part][i][1];
+            ok = tui[s0] == base[s0] && tui[s1] == base[s1] && tui[k] != base[k] &&
+                 tui_code_ptr(tui[k]) && tui_code_ptr(base[k]);
+        }
+    unsigned long got = ok ? fs_got(tui[kFsSlot[0][FS_PAINT]]) : 0;
+    ok = ok && got && got == fs_got(base[kFsSlot[0][FS_PAINT]]);
+    for (int i = 0; ok && i < FS_SLOTS; ++i)
+        ok = fs_thunk_target(tui[kFsSlot[1][i]], top2, got) == tui[kFsSlot[0][i]];
+    if (!ok) { alog("split: TUI background vtable check failed (side panels stay)"); return; }
+    g_fs.top2 = top2;
+    if (tui[FS_FREEZE] == base[FS_FREEZE] && tui_code_ptr(tui[FS_FREEZE])) g_fs.freeze = tui[FS_FREEZE];
+    for (int part = 0; part < 2; ++part)
+        for (int i = 0; i < FS_SLOTS; ++i) {
+            g_fs.orig[part][i] = tui[kFsSlot[part][i]];
+            if (!part) g_fs.base[i] = base[kFsSlot[0][i]];
+        }
+    for (int part = 0; part < 2; ++part)
+        for (int i = 0; i < FS_SLOTS; ++i) tui[kFsSlot[part][i]] = kFsHook[part][i];
+    g_fs.vt = tui;
+    alog("split: TUI background hooked (transparent side panels ready)");
+}
+static void fs_unhook() {
+    if (!fs_hooked()) return;
+    for (int part = 0; part < 2; ++part)
+        for (int i = 0; i < FS_SLOTS; ++i)
+            if (g_fs.vt[kFsSlot[part][i]] == kFsHook[part][i]) g_fs.vt[kFsSlot[part][i]] = g_fs.orig[part][i];
+    g_fs.vt = 0;
+    g_fs.looked = 0;
+}
+static void fs_set(int on) {
+    if (!g_app) return;
+    UiGuard g;
+    bmw::Parcel p(on != 0);
+    g_app->setProperty(FS_PAGE, TUI_PROP_FULLSCREEN, p);
+}
+static void fs_request(int on) {
+    if (on && !g_fs.looked) fs_lookup();
+    if (!g_app) return;
+    if (on) g_fs.on = 1;
+    fs_set(on);
+    g_fs.on = on;
+    if (!on && g_fs.hidden) { fs_pictures_alpha(g_fs.hidden, 255); g_fs.hidden = 0; }
+    alog_val("split: TERMINALUI_FULLSCREEN", on);
+}
+static void fs_off() { if (g_fs.on) fs_request(0); }
+static int fs_repaint() {
+    unsigned long* win = g_fs.hidden ? (unsigned long*)((char*)g_fs.hidden - g_fs.top2) : 0;
+    if (!win || !g_fs.freeze || *(unsigned long**)win != g_fs.vt + FS_TOP2 + 2) return 0;
+    ((FreezeFn)g_fs.freeze)(win, 1);
+    ((FreezeFn)g_fs.freeze)(win, 0);
+    return 1;
+}
+typedef const unsigned long* (*FindControllerFn)(const char*);
+typedef int (*SetBarFn)(const volatile unsigned long*, int);
+static const unsigned long kFindBarSig[4] = {0x2f962f86UL, 0x2fe62fc6UL, 0xc7394f22UL, 0x3c0cdc38UL};
+static const unsigned long kSetBarSig[4]  = {0x2f962f86UL, 0x2fb62fa6UL, 0x2fd62fc6UL, 0xffcb2fe6UL};
+enum { FIND_BAR_CALL = 0x14, SET_BAR_WITHIN = 0x140, BARS_OFF = 0x34 / 4, BAR_SHOWN_OFF = 0x48 / 4, BAR_TYPE_OFF = 0x50 / 4, BAR_TYPES = 5 };
+static struct { const volatile unsigned long* ctrl; SetBarFn set; } g_bar;
+static unsigned long split_bsrf_target(unsigned long a) {
+    const unsigned short* h = (const unsigned short*)a;
+    if (h[0] != 0x0103 || (h[-1] >> 8) != 0xd1) return 0;
+    return a + 4 + *(const unsigned long*)(((a - 2) & ~3UL) + 4 + (h[-1] & 0xff) * 4);
+}
+static int bar_code_is(unsigned long a, const unsigned long* sig) {
+    if (!tui_code_ptr(a) || (a & 3UL)) return 0;
+    const unsigned long* c = (const unsigned long*)a;
+    return c[0] == sig[0] && c[1] == sig[1] && c[2] == sig[2] && c[3] == sig[3];
+}
+static void bar_lookup(void* self) {
+    if (g_bar.set || !self) return;
+    unsigned long f  = (unsigned long)dlsym(self, "_ZN19CNaviMainController22onBtnHddUpdateProgressEP10CHmiButton");
+    unsigned long p  = (unsigned long)dlsym(self, "_ZN23CHmiStatusbarController17onPropertyChangedE17ESystemProperties");
+    unsigned long vt = (unsigned long)dlsym(self, "_ZTV23CHmiStatusbarController");
+    unsigned long find = tui_code_ptr(f) ? split_bsrf_target(f + FIND_BAR_CALL) : 0, set = 0;
+    for (unsigned long a = p + 4; tui_code_ptr(p) && !set && a < p + SET_BAR_WITHIN; a += 2)
+        if (bar_code_is(split_bsrf_target(a), kSetBarSig)) set = split_bsrf_target(a);
+    if (vt && set && bar_code_is(find, kFindBarSig)) {
+        const unsigned long* c = ((FindControllerFn)find)("CHmiStatusbarController");
+        if (c && c[0] == vt + 8 && c[BAR_TYPE_OFF] < BAR_TYPES && !c[BARS_OFF] && c[BAR_SHOWN_OFF] == c[BARS_OFF + c[BAR_TYPE_OFF]]) {
+            g_bar.ctrl = c;
+            g_bar.set = (SetBarFn)set;
+        }
+    }
+    alog_val("split: statusbar controller found", g_bar.set != 0);
+}
+static int bar_hide() {
+    if (!g_bar.set || !g_bar.ctrl[BAR_TYPE_OFF]) return 0;
+    alog_val("split: status bar hidden, type", (int)g_bar.ctrl[BAR_TYPE_OFF]);
+    g_bar.set(g_bar.ctrl, 0);
+    return 1;
+}
+static void fs_visible(int vis) {
+    if (vis == 1 && !g_fs.on && g_aa_polling && file_exists(AAP_SPLIT_ON)) {
+        fs_request(1);
+        g_bar_back = 1;
+    } else if (vis == 0 && g_fs.on) {
+        fs_request(0);
+    }
+}
+static void split_bar_tick() {
+    static int step = 0;
+    static long at = 0;
+    if (!g_fs.on) { step = 0; g_bar_back = 0; return; }
+    long now = mono_ms();
+    if (g_bar.set && g_vis_shown && g_live_disp && g_live_user && bar_hide()) g_bar_back = 1;
+    if (g_bar_back) {
+        g_bar_back = 0;
+        fs_repaint();
+        step = 2;
+        at = now;
+    } else if (step == 2 && (unsigned long)(now - at) >= 300UL) {
+        step = 0;
+        alog_val("split: page 210 repainted", fs_repaint());
+    }
+}
+
 static void keys_install() {
     iba_profile_select();                                  /* iba_a() needs the build profile */
     void* self = dlopen(0, 2);
@@ -3057,6 +3294,10 @@ static void keys_install() {
     tui_key_install(self);
     ccs_install(self);
     dn_install(self);
+    if (file_exists(AAP_SPLIT_ON)) {
+        fs_lookup();
+        bar_lookup(self);
+    }
     g_dn_sent = -1;
 }
 static void keys_restore() {
@@ -3246,6 +3487,8 @@ static bool hmi_stop(void* app) {
     if (!poll_join()) return false;
     keys_restore();
     dn_restore();
+    fs_off();
+    fs_unhook();
     tui_hook_restore();
     auto_runtime_shutdown();
     if (g_iba_target_live && pthread_self() == g_iba_tid) {

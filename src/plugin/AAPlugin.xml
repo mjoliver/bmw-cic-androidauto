@@ -69,7 +69,7 @@
         </components>
       </hmiState>
       <terminalUI id="210" action="211" text="Auto">
-        <properties><property id="26" value="2,0,8" /></properties>
+        <properties><property id="26" value="0,0,8" /></properties>
         <components />
       </terminalUI>
     </hmiStates>
